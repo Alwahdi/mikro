@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { authenticateAgent, markAgentSeen } from "@/lib/router-agent";
 import { dbGet, dbInsert, dbPatch } from "@/lib/telegram-db";
+import { sendTelegramTextReportPdf } from "@/lib/telegram-pdf-report";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -382,7 +383,14 @@ export async function POST(req: NextRequest) {
   try {
     if (previewKinds.includes(command.kind)) await handlePrivilegedPreview(command, data);
     else if (writeKinds.includes(command.kind)) await handlePrivilegedWrite(command, data);
-    else await deliver(command, renderRead(command.kind as ReadKind, data));
+    else {
+      const rendered=renderRead(command.kind as ReadKind,data);
+      await deliver(command,rendered);
+      if(ok&&command.chat_id>0){
+        const titles:Record<string,string>={logs:"سجل الراوتر",interfaces:"واجهات الراوتر",dhcp:"DHCP Leases",hotspot:"Hotspot Overview",top_usage:"أعلى المستخدمين استهلاكًا"};
+        try{await sendTelegramTextReportPdf(command.chat_id,{title:titles[command.kind]||"تقرير الراوتر",filenameHint:`agent-${command.kind}`,reportType:`agent-${command.kind}`},rendered);}catch(pdfError){console.error("Agent read PDF generation failed",pdfError);}
+      }
+    }
   } catch (error) {
     console.error("Agent v2 Telegram delivery failed", error);
   }
