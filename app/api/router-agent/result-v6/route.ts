@@ -56,12 +56,12 @@ async function send(chatId: number, text: string) {
 }
 
 export async function POST(req: NextRequest) {
-  const fallback = req.clone();
-  const raw = await req.text();
+  const bodyRequest = req.clone();
+  const raw = await bodyRequest.text();
   if (raw.length > 12_000) return new NextResponse("payload too large", { status: 413 });
   const data = parse(raw);
   const commandId = data.id || "";
-  if (!commandId) return v5Result(fallback);
+  if (!commandId) return v5Result(req);
 
   const commands = await dbGet<Cmd>("tg_agent_commands", {
     id: "eq." + commandId,
@@ -70,7 +70,7 @@ export async function POST(req: NextRequest) {
   });
   const command = commands[0];
   if (!command || !["vlan_usage", "vlan_daily_report_data"].includes(command.kind)) {
-    return v5Result(fallback);
+    return v5Result(req);
   }
 
   const networkId = req.nextUrl.searchParams.get("network") || "";
