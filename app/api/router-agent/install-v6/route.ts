@@ -4,7 +4,7 @@ import { GET as v5Installer } from "../install-v5/route";
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
-const v6Blocks = \`
+const v6Blocks = `
     :if ($kind = "VLAN_USAGE") do={
         :do {
             :local part 0
@@ -120,7 +120,7 @@ const v6Blocks = \`
         }
     }
 
-\`;
+`;
 
 export async function GET(req: NextRequest) {
   const response = await v5Installer(req);
