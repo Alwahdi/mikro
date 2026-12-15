@@ -1,6 +1,7 @@
 import { decryptSecret } from "./telegram-crypto";
 import { dbGet, dbInsert } from "./telegram-db";
 import { RouterOSClient } from "./routeros-api";
+import { sendTelegramPdfReport } from "./telegram-pdf-report";
 import type { TgUpdate } from "./telegram-extra";
 
 type BotUser={telegram_user_id:number;active_network_id?:string|null};
@@ -54,4 +55,37 @@ export function renderAgentDiagnosis(data:Record<string,string>){const total=num
   return `🔎 <b>${esc(data.identity||"MikroTik")} • تشخيص الشبكة</b>\n━━━━━━━━━━━━━━━━━━\n🌐 الإنترنت: ${ping>0?"🟢 يعمل":"🔴 لا يرد"}\n📍 Ping replies: <b>${ping}/3</b>\n🔗 PPPoE Running: <b>${ppp}</b>\n👥 المتصلون: <b>${online}</b>\n⚙️ CPU: <b>${cpu}%</b>\n🧠 RAM: <b>${ram}%</b>\n⏱ Uptime: ${esc(data.uptime||"-")}\n🧩 RouterOS: ${esc(data.version||"-")}\n\n<b>🧠 القراءة</b>\n${issues.join("\n")}\n\n<b>🎯 الإجراء المقترح</b>\n${actions.slice(0,3).map((x,i)=>`${i+1}. ${esc(x)}`).join("\n")}\n\nℹ️ Agent الحالي يؤكد وصول Ping لكنه لا يقيس زمن latency بالمللي ثانية؛ لذلك لن أخمّن قيمة غير موجودة.`;}
 
 export async function handleTelegramDiagnose(update:TgUpdate):Promise<boolean>{const m=update.message;if(!m?.from)return false;const n=await activeNetwork(m.from.id);if(!n){await send(m.chat.id,"📭 لا توجد شبكة نشطة. أضف أو اختر شبكة أولاً.");return true;}if(n.connection_mode==="agent"){const last=n.agent_last_seen_at?new Date(n.agent_last_seen_at).getTime():0;const online=Date.now()-last<90_000;const waiting=await send(m.chat.id,`${online?"🔎":"🟠"} <b>${esc(n.identity||n.label)}</b>\nجاري جمع Telemetry التشخيص عبر Agent…`);await dbInsert("tg_agent_commands",{network_id:n.id,telegram_user_id:m.from.id,chat_id:m.chat.id,reply_message_id:waiting.message_id,kind:"status",payload:{mode:"diagnose"},status:"pending"});return true;}
-  await send(m.chat.id,`🔎 <b>${esc(n.identity||n.label)}</b>\nأفحص الإنترنت وDNS وWAN/PPPoE والـdefault route وموارد الراوتر…\n🔒 قراءة فقط؛ لن أغيّر أي إعداد.`);try{const s=await snapshotDirect(n);await send(m.chat.id,renderDirect(s));}catch(e){await send(m.chat.id,`🔴 تعذر إكمال التشخيص.\n<code>${esc(e instanceof Error?e.message:e)}</code>`);}return true;}
+  await send(m.chat.id,`🔎 <b>${esc(n.identity||n.label)}</b>\nأفحص الإنترنت وDNS وWAN/PPPoE والـdefault route وموارد الراوتر…\n🔒 قراءة فقط؛ لن أغيّر أي إعداد.`);try{
+    const s=await snapshotDirect(n);
+    await send(m.chat.id,renderDirect(s));
+    try{
+      const observations:string[]=[];const actions:string[]=[];
+      if(s.pingReplies===0){observations.push("لا يوجد رد من 8.8.8.8.");actions.push("افحص الـWAN والـgateway والـdefault route ومزود الخدمة.");}
+      else{
+        if(s.lossPct>=25){observations.push(`Packet loss مرتفع: ${s.lossPct}%.`);actions.push("افحص جودة الخط الخارجي والـWAN.");}
+        else if(s.lossPct>0)observations.push(`يوجد Packet loss: ${s.lossPct}%.`);
+        if((s.avgPingMs??0)>=250){observations.push(`Ping مرتفع: ${s.avgPingMs}ms.`);actions.push("افحص ضغط الـWAN وQueues وأعلى المستهلكين.");}
+        if(s.dnsReplies===0){observations.push("اختبار الاسم لم يرد بينما اختبار IP متاح؛ توجد علامة على مشكلة DNS.");actions.push("راجع DNS servers وإعدادات /ip dns.");}
+      }
+      if(s.cpu>=90){observations.push(`CPU مرتفع جدًا: ${s.cpu}%.`);actions.push("حدد مصدر الحمل قبل إضافة أي Rules جديدة.");}
+      if(s.ram>=92)observations.push(`استخدام RAM مرتفع: ${s.ram}%.`);
+      if(!observations.length)observations.push("المؤشرات الأساسية التي تم فحصها طبيعية الآن.");
+      if(!actions.length)actions.push("لا يوجد تغيير ضروري الآن؛ راقب الشبكة وقت ظهور المشكلة.");
+      await sendTelegramPdfReport(m.chat.id,{
+        title:"تقرير تشخيص الشبكة",subtitle:"فحص الإنترنت وDNS وWAN وموارد الراوتر",network:s.identity,reportType:"diagnosis",filenameHint:`${s.identity}-diagnosis`,
+        summary:s.pingReplies>0?"الاتصال بالإنترنت متاح وقت الفحص. راجع المؤشرات والملاحظات أدناه.":"لم يصل رد من الإنترنت وقت الفحص. راجع الملاحظات والإجراءات المقترحة.",
+        metrics:[
+          {label:"الإنترنت",value:s.pingReplies>0?"يعمل":"لا يرد",tone:s.pingReplies>0?"good":"bad"},
+          {label:"متوسط Ping",value:s.avgPingMs===null?"-":`${s.avgPingMs} ms`,tone:(s.avgPingMs??0)>=250?"bad":(s.avgPingMs??0)>=120?"warn":"good"},
+          {label:"Packet loss",value:`${s.lossPct}%`,tone:s.lossPct>=25?"bad":s.lossPct>0?"warn":"good"},
+          {label:"CPU",value:`${s.cpu}%`,tone:s.cpu>=90?"bad":s.cpu>=75?"warn":"good"},
+          {label:"RAM",value:`${s.ram}%`,tone:s.ram>=92?"warn":"good"},
+          {label:"المتصلون",value:String(s.online),tone:"neutral"},
+        ],
+        sections:[
+          {title:"تفاصيل الراوتر",pairs:[{label:"RouterOS",value:s.version},{label:"Uptime",value:s.uptime},{label:"Default routes",value:`${s.activeDefaultRoutes}/${s.defaultRoutes} فعالة`},{label:"PPPoE",value:`${s.pppoeRunning}/${s.pppoeConfigured} Running`},{label:"DNS",value:s.dnsReplies===null?"لم يختبر":s.dnsReplies>0?"يعمل":"مشتبه"}]},
+          {title:"القراءة",bullets:observations},{title:"الإجراءات المقترحة",bullets:actions.slice(0,5)},
+        ],
+      });
+    }catch(pdfError){console.error("Diagnosis PDF generation failed",pdfError);}
+  }catch(e){await send(m.chat.id,`🔴 تعذر إكمال التشخيص.\n<code>${esc(e instanceof Error?e.message:e)}</code>`);}return true;}
