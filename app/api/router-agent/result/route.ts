@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { authenticateAgent, markAgentSeen } from "@/lib/router-agent";
 import { dbGet, dbInsert, dbPatch } from "@/lib/telegram-db";
 import { renderAgentDiagnosis } from "@/lib/telegram-diagnose";
+import { sendTelegramTextReportPdf } from "@/lib/telegram-pdf-report";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -165,6 +166,13 @@ export async function POST(req: NextRequest) {
     await dbPatch("tg_networks", { identity: data.identity || network.label, router_os_version: data.version || null, agent_capabilities: { transport: "https-fetch", status: true, ping: true, router: true, online: true, vlans: true, vlan: true, sales: true, card: true }, updated_at: new Date().toISOString() }, { id: `eq.${networkId}` });
   }
   if (command.kind === "sales") { try { await persistAgentSales(networkId, data); } catch (error) { console.error("Agent sales persistence failed", error); } }
-  try { await deliver(command, render(command, data)); } catch (error) { console.error("Agent Telegram delivery failed", error); }
+  try {
+    const rendered=render(command,data);
+    await deliver(command,rendered);
+    if(ok&&command.chat_id>0&&command.kind!=="ping"){
+      const title=command.kind==="card"?`تقرير الكرت ${data.username||"-"}`:command.kind==="sales"?"تقرير مبيعات اليوم":command.kind==="online"?"المستخدمون المتصلون الآن":command.kind==="vlans"?"تقرير VLANs":command.kind==="vlan"?`تقرير VLAN ${data.vlan_id||"-"}`:command.kind==="router"?"معلومات الراوتر":command.payload?.mode==="diagnose"?"تقرير تشخيص الشبكة":"تقرير حالة الشبكة";
+      try{await sendTelegramTextReportPdf(command.chat_id,{title,network:data.identity||network.label,filenameHint:`${network.label}-${command.kind}`,reportType:`agent-${command.kind}`},rendered);}catch(pdfError){console.error("Agent PDF generation failed",pdfError);}
+    }
+  } catch (error) { console.error("Agent Telegram delivery failed", error); }
   return NextResponse.json({ ok: true });
 }
