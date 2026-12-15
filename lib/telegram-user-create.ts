@@ -1,10 +1,11 @@
 import { decryptSecret, encryptSecret } from "./telegram-crypto";
-import { dbGet, dbInsert, dbPatch } from "./telegram-db";
+import { dbGet, dbInsert, dbPatch, dbUpsert } from "./telegram-db";
 import { RouterOSClient } from "./routeros-api";
 import type { TgUpdate } from "./telegram-extra";
 
 type Network={id:string;telegram_user_id:number;label:string;connection_mode:"direct"|"agent";host?:string|null;port?:number|null;username?:string|null;password_ciphertext?:string|null;protocol:"api"|"api-ssl";tls_verify:boolean;identity?:string|null;router_os_version?:string|null};
 type BotUser={telegram_user_id:number;active_network_id?:string|null};
+type NluContext={telegram_user_id:number;metadata?:Record<string,unknown>|null;updated_at?:string|null};
 type Source="user-manager-v6"|"user-manager-v7"|"hotspot";
 type Session={id:string;telegram_user_id:number;chat_id:number;network_id:string;username:string;source:Source;customer?:string|null;profiles:string[];selected_profile?:string|null;password_ciphertext?:string|null;step:string;expires_at:string;created_at:string};
 
@@ -21,7 +22,10 @@ async function exactNetwork(uid:number,id:string){return (await dbGet<Network>("
 async function audit(s:Session,phase:string,details:Record<string,unknown>={}){await dbInsert("tg_action_audit",{telegram_user_id:s.telegram_user_id,chat_id:s.chat_id,network_id:s.network_id,pending_action_id:null,action_type:"add_user",target_type:"user",target_value:s.username,phase,details});}
 
 function usernameFrom(raw:string){const quoted=raw.match(/["'«]([^"'»]{2,128})["'»]/u)?.[1]?.trim();if(quoted&&/^[\p{L}\p{N}_.@:+-]{2,128}$/u.test(quoted))return quoted;const m=raw.match(/(?:اضف|أضف|انشئ|أنشئ|سوي|اعمل|create|add)\s*(?:لي\s*)?(?:مستخدم|يوزر|كرت|user|card)\s*[:#-]?\s*([\p{L}\p{N}_.@:+-]{2,128})/iu)?.[1];return m||null;}
-function isAddUserRequest(raw:string){return /(?:اضف|أضف|انشئ|أنشئ|سوي|اعمل|create|add)\s*(?:لي\s*)?(?:مستخدم|يوزر|كرت|user|card)(?:\s|$)/iu.test(raw.trim());}
+function isAddUserRequest(raw:string){return /(?:اضف|أضف|اضافه|إضافة|اضافة|انشئ|أنشئ|سوي|اعمل|create|add)\s*(?:لي\s*)?(?:مستخدم|يوزر|كرت|كرن|بطاقه|بطاقة|user|card)(?:\s|$)/iu.test(raw.trim());}
+function bareUsername(raw:string){const x=raw.trim().replace(/^["'«]+|["'»،,.!?]+$/g,"");if(x.length<2||x.length>128)return null;if(!/^[\p{L}\p{N}_.@:+-]+$/u.test(x))return null;const blocked=new Set(["الغاء","إلغاء","cancel","رجوع","back","تمام","اوكي","ok","نعم","لا"]);return blocked.has(x.toLowerCase())?null:x;}
+async function getCreatePrompt(uid:number){const rows=await dbGet<NluContext>("tg_nlu_context",{telegram_user_id:`eq.${uid}`,select:"telegram_user_id,metadata,updated_at",limit:"1"});const row=rows[0];const meta=row?.metadata||{};const at=Date.parse(String(meta.pending_add_user_at||""));return meta.pending_add_user===true&&Number.isFinite(at)&&Date.now()-at<10*60_000?row:null;}
+async function setCreatePrompt(uid:number,enabled:boolean){const rows=await dbGet<NluContext>("tg_nlu_context",{telegram_user_id:`eq.${uid}`,select:"telegram_user_id,metadata",limit:"1"});const metadata={...(rows[0]?.metadata||{})};if(enabled){metadata.pending_add_user=true;metadata.pending_add_user_at=new Date().toISOString();}else{delete metadata.pending_add_user;delete metadata.pending_add_user_at;}await dbUpsert("tg_nlu_context",{telegram_user_id:uid,metadata,updated_at:new Date().toISOString()},"telegram_user_id");}
 function profileKeyboard(sessionId:string,profiles:string[]){const buttons=profiles.slice(0,12).map((p,i)=>({text:p,callback_data:`uc:p:${sessionId}:${i}`}));const rows=[] as Array<Array<{text:string;callback_data:string}>>;for(let i=0;i<buttons.length;i+=2)rows.push(buttons.slice(i,i+2));rows.push([{text:"❌ إلغاء",callback_data:`uc:no:${sessionId}`}]);return{inline_keyboard:rows};}
 function passwordKeyboard(id:string){return{inline_keyboard:[[{text:"🚫 بدون كلمة مرور",callback_data:`uc:none:${id}`}],[{text:"🔑 نفس اسم المستخدم",callback_data:`uc:same:${id}`}],[{text:"✍️ كلمة مرور مختلفة",callback_data:`uc:custom:${id}`}],[{text:"❌ إلغاء",callback_data:`uc:no:${id}`}]]};}
 function confirmKeyboard(id:string){return{inline_keyboard:[[{text:"✅ إنشاء المستخدم",callback_data:`uc:ok:${id}`}],[{text:"❌ إلغاء",callback_data:`uc:no:${id}`}]]};}
@@ -52,4 +56,10 @@ async function callback(update:TgUpdate){const cb=update.callback_query;if(!cb?.
 
 async function passwordMessage(update:TgUpdate){const m=update.message;if(!m?.text||!m.from)return false;const s=await latestAwaitingPassword(m.from.id);if(!s)return false;const raw=m.text.trim();if(!raw)return true;await del(m.chat.id,m.message_id);if(raw.length<1||raw.length>128){await send(m.chat.id,"❌ كلمة المرور يجب أن تكون بين 1 و128 حرفًا. أرسلها مرة أخرى.");return true;}await dbPatch("tg_user_create_sessions",{password_ciphertext:encryptSecret(raw),step:"confirm",updated_at:new Date().toISOString()},{id:`eq.${s.id}`});const fresh={...s,password_ciphertext:"stored",step:"confirm"};await showConfirm(fresh,m.chat.id);return true;}
 
-export async function handleTelegramUserCreate(update:TgUpdate):Promise<boolean>{if(await callback(update))return true;if(await passwordMessage(update))return true;const m=update.message;if(!m?.text||!m.from)return false;const raw=m.text.trim();if(!isAddUserRequest(raw)&&!/^\/adduser(?:@\w+)?(?:\s|$)/i.test(raw))return false;const username=usernameFrom(raw.replace(/^\/adduser(?:@\w+)?/i,"أضف المستخدم"));if(!username){await send(m.chat.id,"➕ فهمت أنك تريد إضافة مستخدم. ارسل الاسم في نفس الرسالة، مثال:\n<code>أضف المستخدم AB-129</code>");return true;}return start(update,username);}
+export async function handleTelegramUserCreate(update:TgUpdate):Promise<boolean>{if(await callback(update))return true;if(await passwordMessage(update))return true;const m=update.message;if(!m?.text||!m.from)return false;const raw=m.text.trim();
+  const pendingPrompt=await getCreatePrompt(m.from.id);
+  if(pendingPrompt&&!raw.startsWith("/")){const candidate=bareUsername(raw);if(candidate){await setCreatePrompt(m.from.id,false);return start(update,candidate);}if(/^(?:الغاء|إلغاء|cancel|خلاص)$/iu.test(raw)){await setCreatePrompt(m.from.id,false);await send(m.chat.id,"❌ ألغيت إضافة المستخدم.");return true;}await send(m.chat.id,"👤 أرسل اسم المستخدم فقط، مثل <code>AB-129</code> أو <code>7678kk</code>.\nوللإلغاء أرسل <code>الغاء</code>.");return true;}
+  if(!isAddUserRequest(raw)&&!/^\/adduser(?:@\w+)?(?:\s|$)/i.test(raw))return false;
+  const username=usernameFrom(raw.replace(/^\/adduser(?:@\w+)?/i,"أضف المستخدم"));
+  if(!username){await setCreatePrompt(m.from.id,true);await send(m.chat.id,"➕ <b>إضافة مستخدم جديد</b>\n━━━━━━━━━━━━━━━━━━\n👤 ما اسم المستخدم/الكرت الذي تريد إضافته؟\n\nأرسله الآن فقط، مثل: <code>AB-129</code> أو <code>7678kk</code>.");return true;}
+  await setCreatePrompt(m.from.id,false);return start(update,username);}
