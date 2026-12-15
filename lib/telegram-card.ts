@@ -1,6 +1,6 @@
 import { decryptSecret } from "./telegram-crypto";
 import { dbGet } from "./telegram-db";
-import { RouterOSClient } from "./routeros-api";
+import { RouterOSClient } from "./routeros-api";\nimport { sendTelegramPdfReport } from "./telegram-pdf-report";
 import type { TgUpdate } from "./telegram-extra";
 
 type BotUser = {
