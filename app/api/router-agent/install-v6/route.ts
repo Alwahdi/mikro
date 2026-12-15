@@ -66,6 +66,52 @@ const v6Blocks = `
             :local total 0
             :local items ""
             :local truncated 0
+            :local ppart 0
+            :do {
+                :local pcount 0
+                :local pitems ""
+                :if ($major = "7") do={
+                    :foreach p in=[/user-manager user-profile find] do={
+                        :local u [/user-manager user-profile get $p user]
+                        :local pr [/user-manager user-profile get $p profile]
+                        :local ps [/user-manager user-profile get $p state]
+                        :if (([:len $u] > 0) && ([:len $pr] > 0)) do={
+                            :if ([:len $pitems] > 0) do={ :set pitems ($pitems . ";") }
+                            :set pitems ($pitems . $u . "~" . $pr . "~" . $ps)
+                            :set pcount ($pcount + 1)
+                            :if ($pcount >= 28) do={
+                                :local pchunk ("id=" . $cmdId . "\\nstatus=profilechunk\\npart=" . $ppart . "\\nitems=" . $pitems)
+                                :do { /tool fetch url=$resultUrl http-method=post http-header-field="Content-Type:text/plain" http-data=$pchunk keep-result=no } on-error={}
+                                :set ppart ($ppart + 1)
+                                :set pcount 0
+                                :set pitems ""
+                            }
+                        }
+                    }
+                } else={
+                    :foreach urec in=[/tool user-manager user find] do={
+                        :local u [/tool user-manager user get $urec username]
+                        :local pr [/tool user-manager user get $urec actual-profile]
+                        :if (([:len $u] > 0) && ([:len $pr] > 0)) do={
+                            :if ([:len $pitems] > 0) do={ :set pitems ($pitems . ";") }
+                            :set pitems ($pitems . $u . "~" . $pr . "~")
+                            :set pcount ($pcount + 1)
+                            :if ($pcount >= 28) do={
+                                :local pchunk ("id=" . $cmdId . "\\nstatus=profilechunk\\npart=" . $ppart . "\\nitems=" . $pitems)
+                                :do { /tool fetch url=$resultUrl http-method=post http-header-field="Content-Type:text/plain" http-data=$pchunk keep-result=no } on-error={}
+                                :set ppart ($ppart + 1)
+                                :set pcount 0
+                                :set pitems ""
+                            }
+                        }
+                    }
+                }
+                :if ([:len $pitems] > 0) do={
+                    :local pchunk ("id=" . $cmdId . "\\nstatus=profilechunk\\npart=" . $ppart . "\\nitems=" . $pitems)
+                    :do { /tool fetch url=$resultUrl http-method=post http-header-field="Content-Type:text/plain" http-data=$pchunk keep-result=no } on-error={}
+                    :set ppart ($ppart + 1)
+                }
+            } on-error={}
             :if ($major = "7") do={
                 :foreach s in=[/user-manager session find where started~$today] do={
                     :set total ($total + 1)
@@ -114,9 +160,9 @@ const v6Blocks = `
                 :do { /tool fetch url=$resultUrl http-method=post http-header-field="Content-Type:text/plain" http-data=$chunk keep-result=no } on-error={}
                 :set part ($part + 1)
             }
-            :set body ("id=" . $cmdId . "\\nstatus=ok\\ndone=1\\nparts=" . $part . "\\ntotal_sessions=" . $total . "\\nsession_truncated=" . $truncated . "\\nsession_source=user-manager")
+            :set body ("id=" . $cmdId . "\\nstatus=ok\\ndone=1\\nparts=" . $part . "\\nprofile_parts=" . $ppart . "\\ntotal_sessions=" . $total . "\\nsession_truncated=" . $truncated . "\\nsession_source=user-manager")
         } on-error={
-            :set body ("id=" . $cmdId . "\\nstatus=ok\\ndone=1\\nparts=0\\ntotal_sessions=0\\nsession_truncated=0\\nsession_source=unavailable")
+            :set body ("id=" . $cmdId . "\\nstatus=ok\\ndone=1\\nparts=0\\nprofile_parts=" . $ppart . "\\ntotal_sessions=0\\nsession_truncated=0\\nsession_source=unavailable")
         }
     }
 
