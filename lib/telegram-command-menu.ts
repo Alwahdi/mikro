@@ -17,6 +17,7 @@ const commands=[
   {command:"printcards",description:"تجهيز كروت A4 PDF للطباعة"},
   {command:"vlans",description:"عرض VLANs"},
   {command:"vlan",description:"فحص VLAN محددة"},
+  {command:"vlanreport",description:"تقرير VLAN يومي واستهلاك الكروت"},
   {command:"ping",description:"اختبار Ping"},
   {command:"router",description:"معلومات وموارد الراوتر"},
   {command:"wan",description:"حالة WAN والبوابات"},

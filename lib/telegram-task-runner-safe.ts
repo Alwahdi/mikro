@@ -4,9 +4,10 @@ import { dbGet, dbInsert, dbPatch } from "./telegram-db";
 import { RouterOSClient } from "./routeros-api";
 import { runSalesForNetwork } from "./telegram-sales";
 import { nextRun } from "./telegram-scheduler";
+import { nextVlanReportRun, runVlanDailyReportTask, type VlanReportTask } from "./telegram-vlan-daily-report";
 import type { ScheduleSpec } from "./telegram-nlu-pro";
 
-type Task={id:string;telegram_user_id:number;network_id:string;task_type:string;payload:Record<string,unknown>;next_run_at:string|null;enabled:boolean};
+type Task={id:string;telegram_user_id:number;network_id:string;task_type:string;payload:Record<string,unknown>;timezone?:string|null;next_run_at:string|null;enabled:boolean};
 type Network={id:string;telegram_user_id:number;label:string;identity?:string|null;router_os_version?:string|null;connection_mode:"direct"|"agent";host?:string|null;port?:number|null;username?:string|null;password_ciphertext?:string|null;protocol:"api"|"api-ssl";tls_verify:boolean};
 
 function token(){const v=process.env.TELEGRAM_BOT_TOKEN;if(!v)throw new Error("TELEGRAM_BOT_TOKEN is missing");return v;}
@@ -15,7 +16,7 @@ async function send(chatId:number,text:string){const r=await fetch(`https://api.
 function clientFor(n:Network){if(n.connection_mode!=="direct"||!n.host||!n.port||!n.username||!n.password_ciphertext)throw new Error("Direct API credentials are incomplete");return new RouterOSClient({host:n.host,port:n.port,username:n.username,password:decryptSecret(n.password_ciphertext),tls:n.protocol==="api-ssl",rejectUnauthorized:n.tls_verify,timeoutMs:25000});}
 function exactNetwork(t:Task){return dbGet<Network>("tg_networks",{id:`eq.${t.network_id}`,telegram_user_id:`eq.${t.telegram_user_id}`,select:"*",limit:"1"}).then(r=>r[0]??null);}
 function versionParts(v?:string|null){const m=/^(\d+)(?:\.(\d+))?/.exec(v||"");return {major:Number(m?.[1]||0),minor:Number(m?.[2]||0)};}
-function taskLabel(t:string){return ({status:"تقرير الحالة",diagnose:"فحص الشبكة",ping:"Ping",sales:"مبيعات اليوم",backup_binary:"Binary Backup",backup_rsc:"RSC Backup"} as Record<string,string>)[t]||t;}
+function taskLabel(t:string){return ({status:"تقرير الحالة",diagnose:"فحص الشبكة",ping:"Ping",sales:"مبيعات اليوم",backup_binary:"Binary Backup",backup_rsc:"RSC Backup",vlan_daily_report:"تقرير VLAN اليومي"} as Record<string,string>)[t]||t;}
 
 async function queueAgent(task:Task,kind:string,payload:Record<string,unknown>={}){
   const chatId=Number(task.payload?.chat_id||task.telegram_user_id);
@@ -62,6 +63,7 @@ async function directBinary(task:Task,n:Network){
 async function execute(task:Task){
   const n=await exactNetwork(task);if(!n)throw new Error("الشبكة المرتبطة بهذه المهمة لم تعد موجودة");
   if(task.task_type==="sales")return runSalesForNetwork(Number(task.payload?.chat_id||task.telegram_user_id),task.telegram_user_id,task.network_id);
+  if(task.task_type==="vlan_daily_report")return runVlanDailyReportTask(task as VlanReportTask);
   if(task.task_type==="backup_rsc")throw new Error("RSC المجدول متوقف حتى تتوفر وسيلة نقل ملف كامل على هذا الإصدار");
   if(n.connection_mode==="agent"){
     if(task.task_type==="status")return queueAgent(task,"status");
@@ -80,7 +82,9 @@ export async function runDueTasksSafe(){
   const now=new Date();const due=await dbGet<Task>("tg_scheduled_tasks",{enabled:"eq.true",next_run_at:`lte.${now.toISOString()}`,select:"*",order:"next_run_at.asc",limit:"20"});const results:Array<{id:string;ok:boolean;network_id:string}>=[];
   for(const task of due){
     const spec=task.payload?.spec as ScheduleSpec|undefined;if(!spec){await dbPatch("tg_scheduled_tasks",{enabled:false,last_status:"invalid schedule",updated_at:now.toISOString()},{id:`eq.${task.id}`});results.push({id:task.id,ok:false,network_id:task.network_id});continue;}
-    const next=nextRun(spec,now);
+    const next=task.task_type==="vlan_daily_report"
+      ? nextVlanReportRun(spec,task.timezone||"Asia/Aden",now)
+      : nextRun(spec,now);
     await dbPatch("tg_scheduled_tasks",{next_run_at:next.toISOString(),last_run_at:now.toISOString(),last_status:"running",updated_at:now.toISOString()},{id:`eq.${task.id}`,next_run_at:`eq.${task.next_run_at}`});
     try{await execute(task);await dbPatch("tg_scheduled_tasks",{last_status:"ok",updated_at:new Date().toISOString()},{id:`eq.${task.id}`});results.push({id:task.id,ok:true,network_id:task.network_id});}
     catch(e){const msg=e instanceof Error?e.message:String(e);await dbPatch("tg_scheduled_tasks",{last_status:`error: ${msg.slice(0,300)}`,updated_at:new Date().toISOString()},{id:`eq.${task.id}`});try{await send(Number(task.payload?.chat_id||task.telegram_user_id),`🔴 فشلت المهمة المجدولة <b>${esc(taskLabel(task.task_type))}</b>\n${esc(msg)}`);}catch{}results.push({id:task.id,ok:false,network_id:task.network_id});}

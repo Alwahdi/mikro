@@ -22,6 +22,7 @@ import { handleTelegramUserAdmin } from "@/lib/telegram-user-admin";
 import { handleTelegramUserFollowup } from "@/lib/telegram-user-followup";
 import { handleTelegramUserRenew, handleTelegramUserRenewCallback } from "@/lib/telegram-user-renew";
 import { handleTelegramUserSearch } from "@/lib/telegram-user-search";
+import { handleTelegramVlanDailyReport } from "@/lib/telegram-vlan-daily-report";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -34,6 +35,7 @@ export async function POST(req:NextRequest){const expected=process.env.TELEGRAM_
   after(async()=>{try{
     // Safe/idempotent Telegram command-menu refresh; returns false so /start continues normally.
     await syncTelegramCommandMenuOnStart(update);
+    if(await handleTelegramVlanDailyReport(update))return;
     if(await handleTelegramAgentRenewCallback(update))return;
     if(await handleTelegramUserRenewCallback(update))return;
     if(await handlePrivilegedCallback(update))return;

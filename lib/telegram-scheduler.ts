@@ -26,7 +26,7 @@ export function nextRun(spec:ScheduleSpec,from=new Date()){
   let delta=(spec.weekday-p.weekday+7)%7;let t=new Date(Date.UTC(p.y,p.m,p.day+delta,spec.hour-3,spec.minute,0));if(t.getTime()<=from.getTime()+5_000)t=new Date(t.getTime()+7*24*60*60_000);return t;
 }
 function scheduleLabel(spec:ScheduleSpec){if(spec.kind==="interval")return `كل ${spec.minutes%60===0?`${spec.minutes/60} ساعة`:`${spec.minutes} دقيقة`}`;if(spec.kind==="daily")return `يوميًا ${String(spec.hour).padStart(2,"0")}:${String(spec.minute).padStart(2,"0")}`;const names=["الأحد","الاثنين","الثلاثاء","الأربعاء","الخميس","الجمعة","السبت"];return `كل ${names[spec.weekday]} ${String(spec.hour).padStart(2,"0")}:${String(spec.minute).padStart(2,"0")}`;}
-function taskLabel(task:string){return ({status:"تقرير الحالة",sales:"مبيعات اليوم",backup_rsc:"نسخة RSC",backup_binary:"Binary Cloud Backup",diagnose:"فحص الشبكة"} as Record<string,string>)[task]||task;}
+function taskLabel(task:string){return ({status:"تقرير الحالة",sales:"مبيعات اليوم",backup_rsc:"نسخة RSC",backup_binary:"Binary Cloud Backup",diagnose:"فحص الشبكة",vlan_daily_report:"تقرير VLAN اليومي"} as Record<string,string>)[task]||task;}
 
 export async function createScheduledTask(update:TgUpdate,taskType:string,spec:ScheduleSpec){
   const m=update.message;if(!m?.from)return false;
