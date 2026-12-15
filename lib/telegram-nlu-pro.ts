@@ -3,7 +3,7 @@ import { normalizeLocalText, understandLocalMessage as understandV2, type LocalN
 export type ProIntent =
   | "card" | "online" | "sales" | "vlan_detail" | "vlans" | "router" | "ping" | "status" | "diagnose"
   | "networks" | "use_network" | "add_network" | "cancel" | "help" | "greeting" | "thanks"
-  | "backup" | "schedule" | "show_schedules" | "cancel_schedule" | "logs" | "interfaces" | "dhcp" | "hotspot" | "top_usage" | "unknown";
+  | "backup" | "schedule" | "show_schedules" | "cancel_schedule" | "logs" | "interfaces" | "dhcp" | "hotspot" | "top_usage" | "about" | "unknown";
 
 export type ProResult = {
   intent: ProIntent;
@@ -93,7 +93,7 @@ function parseSchedule(raw: string): ScheduleSpec | null {
     const amount = Number(interval[1] || 1);
     const unit = interval[2];
     const minutes = /ساع|hour/i.test(unit) ? amount * 60 : amount;
-    if (minutes >= 5 && minutes <= 10080) return { kind: "interval", minutes, text: raw.trim() };
+    if (minutes >= 1 && minutes <= 10080) return { kind: "interval", minutes, text: raw.trim() };
   }
   if (/(?:كل ساعتين|every two hours)/i.test(n)) return { kind: "interval", minutes: 120, text: raw.trim() };
   if (/(?:كل ساعه|كل ساعة|hourly)/i.test(n)) return { kind: "interval", minutes: 60, text: raw.trim() };
@@ -135,6 +135,13 @@ function scheduledTask(n: string): ProResult["entities"]["scheduled_task"] {
 
 export function understandProfessionalMessage(raw: string, context?: LocalNluContext | null): ProResult {
   const normalized = normalizeLocalText(raw);
+
+  if (/^(?:كيف حالك|كيفك|شلونك|شخبارك|كيف الامور|كيف الأمور|how are you|how r u)$/i.test(normalized)) {
+    return { intent:"greeting", confidence:0.995, normalized, reason:"natural greeting", entities:{} };
+  }
+  if (/(?:من صاحب (?:هذا )?(?:البوت|البوت هذا)|مين صاحب (?:هذا )?(?:البوت|البوت هذا)|who (?:owns|made|built) (?:this )?bot|who is the owner)/i.test(normalized)) {
+    return { intent:"about", confidence:0.995, normalized, reason:"bot ownership/about question", entities:{} };
+  }
 
   if (/(?:جدولي|جداولي|المهام المجدوله|المهام المجدولة|المواعيد|scheduled tasks|my schedules|show schedules)/i.test(normalized)) {
     return { intent:"show_schedules", confidence:0.99, normalized, reason:"schedule list", entities:{} };
