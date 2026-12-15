@@ -114,9 +114,9 @@ const v6Blocks = `
                 :do { /tool fetch url=$resultUrl http-method=post http-header-field="Content-Type:text/plain" http-data=$chunk keep-result=no } on-error={}
                 :set part ($part + 1)
             }
-            :set body ("id=" . $cmdId . "\\nstatus=ok\\ndone=1\\nparts=" . $part . "\\ntotal_sessions=" . $total . "\\nsession_truncated=" . $truncated)
+            :set body ("id=" . $cmdId . "\\nstatus=ok\\ndone=1\\nparts=" . $part . "\\ntotal_sessions=" . $total . "\\nsession_truncated=" . $truncated . "\\nsession_source=user-manager")
         } on-error={
-            :set body ("id=" . $cmdId . "\\nstatus=error\\nerror=vlan-daily-session-read-failed")
+            :set body ("id=" . $cmdId . "\\nstatus=ok\\ndone=1\\nparts=0\\ntotal_sessions=0\\nsession_truncated=0\\nsession_source=unavailable")
         }
     }
 

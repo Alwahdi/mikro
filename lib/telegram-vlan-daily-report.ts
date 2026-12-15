@@ -174,6 +174,22 @@ async function sendCsv(chatId: number, filename: string, csv: string, caption: s
   return json.result;
 }
 
+async function sendTextDocument(chatId: number, filename: string, text: string, caption: string) {
+  const form = new FormData();
+  form.append("chat_id", String(chatId));
+  form.append("caption", caption.slice(0, 1000));
+  form.append("parse_mode", "HTML");
+  form.append("document", new Blob(["\ufeff" + text], { type: "text/plain;charset=utf-8" }), filename);
+  const response = await fetch("https://api.telegram.org/bot" + botToken() + "/sendDocument", {
+    method: "POST",
+    body: form,
+    cache: "no-store",
+  });
+  const json = await response.json();
+  if (!json.ok) throw new Error(json.description || "Telegram " + response.status);
+  return json.result;
+}
+
 function esc(value: unknown) {
   return String(value ?? "").replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
 }
@@ -524,13 +540,24 @@ async function readDirectCards(network: Network, states: UsageState[]) {
       : "=.proplist=user,user-ip,from-time,till-time,download,upload";
     let sessions: Record<string, string>[] = [];
     try {
-      sessions = await client.command(path, [
-        proplist,
-        "?>" + timeField + "=" + todayRouter + " 00:00:00",
-        "?<" + timeField + "=" + tomorrowRouter + " 00:00:00",
-      ]);
+      try {
+        sessions = await client.command(path, [
+          proplist,
+          "?>" + timeField + "=" + todayRouter + " 00:00:00",
+          "?<" + timeField + "=" + tomorrowRouter + " 00:00:00",
+        ]);
+      } catch {
+        sessions = await client.command(path, [proplist]);
+      }
     } catch {
-      sessions = await client.command(path, [proplist]);
+      return {
+        cards: [] as CardUsage[],
+        unmapped: 0,
+        considered: 0,
+        source: "عدادات VLAN فقط (User Manager غير متاح)",
+        router_date: clockDate,
+        offset_minutes: parseOffsetMinutes(clock[0]?.["gmt-offset"]),
+      };
     }
 
     const aggregated = new Map<string, CardUsage>();
@@ -795,7 +822,7 @@ async function buildAndSendReport(
   if (partial) summary += "\n🟠 <b>ملاحظة أول يوم:</b> قياس عدادات VLAN بدأ الساعة " +
     esc(new Intl.DateTimeFormat("ar-YE", { timeZone, hour: "2-digit", minute: "2-digit" }).format(new Date(firstSample))) +
     "، لذلك حركة VLAN لهذا اليوم جزئية. من الغد يصبح التقرير يومًا كاملًا تقريبًا.\n";
-  summary += "\n📎 أرفقت ملف CSV كامل: كل VLAN + المقارنة + الكروت والجلسات.\n";
+  summary += "\n📎 أرفقت ملف TXT عربي مقروء + CSV كامل: كل VLAN + المقارنة + الكروت والجلسات.\n";
   summary += "ℹ️ حركة VLAN من عدادات Interface، واستهلاك الكروت من " + esc(sessionSource) + ".";
 
   const header = [
@@ -804,34 +831,62 @@ async function buildAndSendReport(
     "Card Total GB","Card Sessions","First Session","Last Session"
   ];
   const lines = [header.map(csvCell).join(",")];
-  for (const x of enriched.sort((a, b) => a.row.vlan_id - b.row.vlan_id)) {
+  const sortedEnriched = [...enriched].sort((a, b) => a.row.vlan_id - b.row.vlan_id);
+  const readable: string[] = [
+    "تقرير VLAN اليومي — " + String(network.identity || network.label),
+    "التاريخ: " + dayKey,
+    "إجمالي حركة VLANs: " + formatGb(total) + " GB",
+    "مصدر الكروت: " + sessionSource,
+    "",
+  ];
+  for (const x of sortedEnriched) {
     const vlanCards = cardsByVlan.get(x.row.vlan_id) || [];
     const rows = vlanCards.length ? vlanCards : [null];
     for (const card of rows) {
       lines.push([
-        dayKey,
-        x.row.vlan_id,
-        x.row.vlan_name,
+        dayKey,x.row.vlan_id,x.row.vlan_name,
         x.row.disabled ? "disabled" : (x.row.running ? "running" : "not-running"),
-        formatGb(x.row.total_bytes),
-        formatGb(x.row.rx_bytes),
-        formatGb(x.row.tx_bytes),
+        formatGb(x.row.total_bytes),formatGb(x.row.rx_bytes),formatGb(x.row.tx_bytes),
         x.historyDays ? formatGb(x.avg) : "",
         x.trend == null ? "" : x.trend.toFixed(0),
-        x.row.cards_count,
-        x.row.sessions_count,
-        card?.username || "",
-        card ? formatGb(card.download_bytes) : "",
-        card ? formatGb(card.upload_bytes) : "",
-        card ? formatGb(card.total_bytes) : "",
-        card?.session_count || "",
-        card?.first_session || "",
-        card?.last_session || "",
+        x.row.cards_count,x.row.sessions_count,card?.username || "",
+        card ? formatGb(card.download_bytes) : "",card ? formatGb(card.upload_bytes) : "",
+        card ? formatGb(card.total_bytes) : "",card?.session_count || "",
+        card?.first_session || "",card?.last_session || "",
       ].map(csvCell).join(","));
     }
+    readable.push(
+      "============================================================",
+      "VLAN " + x.row.vlan_id + " — " + x.row.vlan_name,
+      "الحالة: " + (x.row.disabled ? "معطلة" : (x.row.running ? "تعمل" : "غير Running")),
+      "الإجمالي اليوم: " + formatGb(x.row.total_bytes) + " GB",
+      "RX/Download: " + formatGb(x.row.rx_bytes) + " GB",
+      "TX/Upload: " + formatGb(x.row.tx_bytes) + " GB",
+      "متوسط آخر " + x.historyDays + " أيام: " + (x.historyDays ? formatGb(x.avg) + " GB" : "لا يوجد تاريخ كافٍ"),
+      "التغير: " + (x.trend == null ? "—" : pct(x.trend)),
+      "الكروت: " + x.row.cards_count + " | الجلسات: " + x.row.sessions_count
+    );
+    if (!vlanCards.length) readable.push("الكروت المستخدمة: لا توجد جلسات User Manager مرتبطة بهذه VLAN اليوم.");
+    else {
+      readable.push("الكروت المستخدمة:");
+      vlanCards.forEach((card,index)=>readable.push(
+        "  " + (index + 1) + ") " + card.username +
+        " | " + formatGb(card.total_bytes) + " GB" +
+        " | جلسات " + card.session_count +
+        (card.first_session ? " | أول " + card.first_session : "") +
+        (card.last_session ? " | آخر " + card.last_session : "")
+      ));
+    }
+    readable.push("");
   }
 
   await send(chatId, summary);
+  await sendTextDocument(
+    chatId,
+    "vlan-daily-" + dayKey + "-" + String(network.identity || network.label).replace(/[^A-Za-z0-9_.-]+/g, "_") + ".txt",
+    readable.join("\r\n"),
+    "📄 التقرير العربي الكامل لكل VLAN والكروت • " + esc(network.identity || network.label) + " • " + esc(dayKey)
+  );
   await sendCsv(
     chatId,
     "vlan-daily-" + dayKey + "-" + String(network.identity || network.label).replace(/[^A-Za-z0-9_.-]+/g, "_") + ".csv",
@@ -920,8 +975,13 @@ export async function runVlanUsageCollector() {
     const timeZone = validTimeZone(task.timezone || "") ? String(task.timezone) : DEFAULT_TIMEZONE;
     try {
       if (network.connection_mode === "direct") {
-        await collectDirect(network, timeZone);
-        results.push({ network_id: network.id, sampled: true, source: "direct" });
+        const collected = await collectDirect(network, timeZone);
+        results.push({
+          network_id: network.id,
+          sampled: collected.sampled > 0,
+          source: "direct",
+          ...(collected.sampled > 0 ? {} : { reason: "no-vlans" }),
+        });
       } else {
         if (Number(network.agent_version || 0) < 6) {
           results.push({ network_id: network.id, sampled: false, source: "agent", reason: "agent-v6-required" });
@@ -1033,7 +1093,7 @@ export async function processAgentVlanDailyReportResult(
     timeZone,
     parsed.cards,
     parsed.unmapped,
-    "User Manager عبر Agent",
+    data.session_source === "unavailable" ? "عدادات VLAN فقط (User Manager غير متاح)" : "User Manager عبر Agent",
     data.session_truncated === "1",
   );
 }
@@ -1058,6 +1118,17 @@ async function enableReport(
   timeZone = DEFAULT_TIMEZONE,
 ) {
   const tz = validTimeZone(timeZone) ? timeZone : DEFAULT_TIMEZONE;
+
+  // Validate first so a user never sees "enabled" when the router is unreachable
+  // or has no VLAN interfaces to report.
+  if (network.connection_mode === "direct") {
+    const baseline = await collectDirect(network, tz);
+    if (baseline.sampled < 1) throw new Error("لم أجد أي VLAN على هذا الراوتر. لم يتم تفعيل التقرير.");
+  } else {
+    if (Number(network.agent_version || 0) < 6) throw new Error("التقرير الكامل يحتاج Agent v6.");
+    await queueAgent(network, "vlan_usage", 0, { telemetry: true, time_zone: tz });
+  }
+
   const spec: ScheduleSpec = { kind: "daily", hour, minute, text: "تقرير VLAN اليومي" };
   const next = nextVlanReportRun(spec, tz);
   const existing = await reportTaskFor(userId, network.id);
@@ -1084,12 +1155,6 @@ async function enableReport(
       last_status: "scheduled",
       enabled: true,
     });
-  }
-  // Start the baseline immediately; this is safe and read-only.
-  if (network.connection_mode === "direct") {
-    try { await collectDirect(network, tz); } catch (error) { console.error("Initial VLAN baseline failed", error); }
-  } else if (Number(network.agent_version || 0) >= 6) {
-    try { await queueAgent(network, "vlan_usage", 0, { telemetry: true, time_zone: tz }); } catch {}
   }
   return { next, timeZone: tz };
 }
@@ -1167,10 +1232,15 @@ export async function handleTelegramVlanDailyReport(update: TgUpdate): Promise<b
         await showMenu(chatId, callback.from.id, network);
         return true;
       }
-      const enabled = await enableReport(callback.from.id, chatId, network);
-      await send(chatId, "✅ <b>تم تفعيل تقرير VLAN اليومي</b>\n📡 " + esc(network.identity || network.label) +
-        "\n🕐 يوميًا 23:55\n⏭ القادم: " +
-        esc(new Intl.DateTimeFormat("ar-YE", { timeZone: enabled.timeZone, dateStyle: "medium", timeStyle: "short" }).format(enabled.next)));
+      try {
+        const enabled = await enableReport(callback.from.id, chatId, network);
+        await send(chatId, "✅ <b>تم تفعيل تقرير VLAN اليومي</b>\n📡 " + esc(network.identity || network.label) +
+          "\n🕐 يوميًا 23:55\n⏭ القادم: " +
+          esc(new Intl.DateTimeFormat("ar-YE", { timeZone: enabled.timeZone, dateStyle: "medium", timeStyle: "short" }).format(enabled.next)));
+      } catch (error) {
+        await send(chatId, "🔴 <b>لم يتم تفعيل التقرير</b>\n" + esc(error instanceof Error ? error.message : error) +
+          "\n\nتحقق من اتصال الراوتر وبيانات API ثم جرّب مرة أخرى.");
+      }
       return true;
     }
     if (data === "vlan_report:off") {
@@ -1190,7 +1260,11 @@ export async function handleTelegramVlanDailyReport(update: TgUpdate): Promise<b
         enabled: true,
       };
       await send(chatId, "⏳ جاري تجهيز تقرير VLAN الكامل...");
-      await runVlanDailyReportTask({ ...synthetic, payload: { ...(synthetic.payload || {}), chat_id: chatId } });
+      try {
+        await runVlanDailyReportTask({ ...synthetic, payload: { ...(synthetic.payload || {}), chat_id: chatId } });
+      } catch (error) {
+        await send(chatId, "🔴 <b>تعذر تجهيز التقرير الآن</b>\n" + esc(error instanceof Error ? error.message : error));
+      }
       return true;
     }
     if (data === "vlan_report:agent_upgrade") {
@@ -1234,7 +1308,11 @@ export async function handleTelegramVlanDailyReport(update: TgUpdate): Promise<b
       enabled: true,
     };
     await send(message.chat.id, "⏳ جاري تجهيز تقرير VLAN الكامل...");
-    await runVlanDailyReportTask({ ...synthetic, payload: { ...(synthetic.payload || {}), chat_id: message.chat.id } });
+    try {
+      await runVlanDailyReportTask({ ...synthetic, payload: { ...(synthetic.payload || {}), chat_id: message.chat.id } });
+    } catch (error) {
+      await send(message.chat.id, "🔴 <b>تعذر تجهيز التقرير الآن</b>\n" + esc(error instanceof Error ? error.message : error));
+    }
     return true;
   }
 
@@ -1249,10 +1327,15 @@ export async function handleTelegramVlanDailyReport(update: TgUpdate): Promise<b
     }
     const hour = customTime?.hour ?? DEFAULT_HOUR;
     const minute = customTime?.minute ?? DEFAULT_MINUTE;
-    const enabled = await enableReport(message.from.id, message.chat.id, network, hour, minute);
-    await send(message.chat.id, "✅ <b>تم تفعيل تقرير VLAN اليومي</b>\n🕐 يوميًا " +
-      String(hour).padStart(2, "0") + ":" + String(minute).padStart(2, "0") +
-      "\n⏭ القادم: " + esc(new Intl.DateTimeFormat("ar-YE", { timeZone: enabled.timeZone, dateStyle: "medium", timeStyle: "short" }).format(enabled.next)));
+    try {
+      const enabled = await enableReport(message.from.id, message.chat.id, network, hour, minute);
+      await send(message.chat.id, "✅ <b>تم تفعيل تقرير VLAN اليومي</b>\n🕐 يوميًا " +
+        String(hour).padStart(2, "0") + ":" + String(minute).padStart(2, "0") +
+        "\n⏭ القادم: " + esc(new Intl.DateTimeFormat("ar-YE", { timeZone: enabled.timeZone, dateStyle: "medium", timeStyle: "short" }).format(enabled.next)));
+    } catch (error) {
+      await send(message.chat.id, "🔴 <b>لم يتم تفعيل التقرير</b>\n" + esc(error instanceof Error ? error.message : error) +
+        "\n\nتحقق من اتصال الراوتر وبيانات API ثم جرّب مرة أخرى.");
+    }
     return true;
   }
 
