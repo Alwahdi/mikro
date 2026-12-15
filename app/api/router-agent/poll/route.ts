@@ -19,7 +19,8 @@ type NetworkState = { agent_privileged_enabled?: boolean | null; agent_version?:
 
 const V4_ONLY = new Set<AgentKind>(["wan", "routes", "dns", "firewall", "queues"]);
 const V5_ONLY = new Set<AgentKind>(["users"]);
-const V6_ONLY = new Set<AgentKind>(["vlan_usage", "vlan_daily_report_data"]);
+const V6_ONLY = new Set<AgentKind>(["vlan_usage"]);
+const V7_ONLY = new Set<AgentKind>(["vlan_daily_report_data"]);
 function isPrivileged(kind: string) { return kind.startsWith("priv_") && !kind.startsWith("priv_preview_"); }
 function safeArg(value: unknown) { return String(value ?? "").replace(/[|\r\n]/g, "").slice(0, 128); }
 
@@ -60,6 +61,10 @@ export async function GET(req: NextRequest) {
   }
   if (V6_ONLY.has(command.kind) && effectiveVersion < 6) {
     await dbPatch("tg_agent_commands", { status: "error", error: "agent-v6-upgrade-required", completed_at: now }, { id: `eq.${command.id}`, status: "eq.pending" });
+    return new NextResponse("NONE", { headers: { "content-type": "text/plain", "cache-control": "no-store" } });
+  }
+  if (V7_ONLY.has(command.kind) && effectiveVersion < 7) {
+    await dbPatch("tg_agent_commands", { status: "error", error: "agent-v7-upgrade-required", completed_at: now }, { id: `eq.${command.id}`, status: "eq.pending" });
     return new NextResponse("NONE", { headers: { "content-type": "text/plain", "cache-control": "no-store" } });
   }
 
