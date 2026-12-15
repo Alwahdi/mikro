@@ -108,6 +108,28 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ ok: true, accepted: "done" });
     }
 
+    if (data.status === "profilechunk") {
+      const current = (await dbGet<Cmd>("tg_agent_commands", {
+        id: "eq." + command.id,
+        select: "id,result",
+        limit: "1",
+      }))[0];
+      const previous = String(current?.result?.profiles || "");
+      const incoming = String(data.items || "");
+      const combined = previous && incoming ? previous + ";" + incoming : previous || incoming;
+      if (combined.length > 256_000) throw new Error("agent-report-profile-aggregate-too-large");
+      await dbPatch("tg_agent_commands", {
+        result: {
+          ...(current?.result || {}),
+          status: "collecting",
+          profiles: combined,
+          profile_last_part: Number(data.part || 0),
+          updated_at: new Date().toISOString(),
+        },
+      }, { id: "eq." + command.id });
+      return NextResponse.json({ ok: true, accepted: "profilechunk" });
+    }
+
     if (data.status === "chunk") {
       const current = (await dbGet<Cmd>("tg_agent_commands", {
         id: "eq." + command.id,
@@ -122,6 +144,7 @@ export async function POST(req: NextRequest) {
       if (combined.length > 512_000) throw new Error("agent-report-session-aggregate-too-large");
       await dbPatch("tg_agent_commands", {
         result: {
+          ...(current?.result || {}),
           status: "collecting",
           sessions: combined,
           last_part: Number(data.part || 0),
@@ -148,10 +171,12 @@ export async function POST(req: NextRequest) {
       limit: "1",
     }))[0] || command;
     const aggregate = String(current.result?.sessions || "");
+    const profileAggregate = String(current.result?.profiles || "");
     const merged = {
       ...data,
       status: "ok",
       sessions: aggregate,
+      profiles: profileAggregate,
     };
     await processAgentVlanDailyReportResult(current, merged);
     await dbPatch("tg_agent_commands", {
@@ -161,6 +186,7 @@ export async function POST(req: NextRequest) {
         status: "ok",
         total_sessions: data.total_sessions || null,
         parts: data.parts || null,
+        profile_parts: data.profile_parts || null,
         session_truncated: data.session_truncated || "0",
         delivered: true,
       },
