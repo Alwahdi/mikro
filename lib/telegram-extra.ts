@@ -1,6 +1,7 @@
 import { decryptSecret } from "./telegram-crypto";
 import { dbGet, dbInsert, dbPatch, dbUpsert } from "./telegram-db";
 import { RouterOSClient } from "./routeros-api";
+import { sendTelegramPdfReport } from "./telegram-pdf-report";
 
 type TgUser = {
   id: number;
@@ -279,10 +280,12 @@ async function runExtra(chatId: number, user: BotUser, kind: "online" | "vlans" 
   try {
     if (kind === "router") {
       const info = await directRouterInfo(network);
-      return send(
+      await send(
         chatId,
         `🛠 <b>${esc(info.identity)} • معلومات الراوتر</b>\n━━━━━━━━━━━━━━━━━━\n🧩 RouterOS: <b>${esc(info.version)}</b>\n📦 الجهاز: ${esc(info.board)}\n🏗 Architecture: ${esc(info.architecture)}\n🧠 CPU: ${esc(info.cpu)} • ${esc(info.cores)} Core\n⚡ Frequency: ${esc(info.frequency)} MHz\n⏱ Uptime: ${esc(info.uptime)}\n🕐 Timezone: ${esc(info.timezone)}\n\n🔗 الاتصال: Direct ${network.protocol.toUpperCase()}`,
       );
+      try{await sendTelegramPdfReport(chatId,{title:"معلومات الراوتر",subtitle:"ملف فني مختصر عن الجهاز والإصدار",network:info.identity,reportType:"router",filenameHint:`${info.identity}-router`,metrics:[{label:"RouterOS",value:info.version,tone:"neutral"},{label:"الجهاز",value:info.board,tone:"neutral"},{label:"Uptime",value:info.uptime,tone:"good"}],sections:[{title:"المواصفات",pairs:[{label:"Architecture",value:info.architecture},{label:"CPU",value:`${info.cpu} • ${info.cores} Core`},{label:"Frequency",value:`${info.frequency} MHz`},{label:"Timezone",value:info.timezone},{label:"طريقة الاتصال",value:`Direct ${network.protocol.toUpperCase()}`}]}]});}catch(pdfError){console.error("Router PDF generation failed",pdfError);}
+      return true;
     }
 
     if (kind === "online") {
@@ -292,10 +295,12 @@ async function runExtra(chatId: number, user: BotUser, kind: "online" | "vlans" 
         const userName = row.user || "-";
         return `${index + 1}. 👤 <code>${esc(userName)}</code> • ${esc(row.address || "-")}\n   📍 ${esc(row.server || "-")} • ⏱ ${esc(row.uptime || "-")}`;
       });
-      return send(
+      await send(
         chatId,
         `👥 <b>${esc(network.identity || network.label)} • المتصلون الآن</b>\n━━━━━━━━━━━━━━━━━━\n🟢 العدد: <b>${rows.length}</b>\n\n${lines.join("\n") || "لا يوجد مستخدمون متصلون الآن."}${rows.length > visible.length ? `\n\n… +${rows.length - visible.length} مستخدم` : ""}`,
       );
+      try{await sendTelegramPdfReport(chatId,{title:"المستخدمون المتصلون الآن",subtitle:"Hotspot active sessions",network:network.identity||network.label,reportType:"online",filenameHint:`${network.identity||network.label}-online`,metrics:[{label:"المتصلون",value:String(rows.length),tone:rows.length?"good":"neutral"}],sections:[{title:"الجلسات الحالية",columns:[{key:"n",label:"#",width:.5},{key:"user",label:"المستخدم",width:2.3},{key:"ip",label:"IP",width:1.8},{key:"server",label:"Hotspot",width:1.8},{key:"uptime",label:"Uptime",width:1.5}],rows:rows.map((row,index)=>({n:String(index+1),user:row.user||"-",ip:row.address||"-",server:row.server||"-",uptime:row.uptime||"-"}))}]});}catch(pdfError){console.error("Online PDF generation failed",pdfError);}
+      return true;
     }
 
     const rows = await directVlans(network);
@@ -303,10 +308,12 @@ async function runExtra(chatId: number, user: BotUser, kind: "online" | "vlans" 
     const lines = visible.map(
       (row) => `• <b>VLAN ${esc(row["vlan-id"] || "-")}</b> — ${esc(row.name || "-")}${row.running === "false" ? " ⚠️" : ""}`,
     );
-    return send(
+    await send(
       chatId,
       `🧩 <b>${esc(network.identity || network.label)} • VLANs المفعلة</b>\n━━━━━━━━━━━━━━━━━━\n✅ العدد: <b>${rows.length}</b>\n🚫 المعطلة: مستبعدة\n\n${lines.join("\n") || "لا توجد VLANs مفعلة."}${rows.length > visible.length ? `\n\n… +${rows.length - visible.length} VLAN` : ""}\n\nللتفاصيل: <code>/vlan 202</code>`,
     );
+    try{await sendTelegramPdfReport(chatId,{title:"تقرير VLANs",subtitle:"قائمة VLANs المفعلة وحالتها",network:network.identity||network.label,reportType:"vlans",filenameHint:`${network.identity||network.label}-vlans`,metrics:[{label:"VLANs المفعلة",value:String(rows.length),tone:"good"}],sections:[{title:"القائمة",columns:[{key:"id",label:"VLAN ID",width:1},{key:"name",label:"الاسم",width:3},{key:"running",label:"الحالة",width:1.4}],rows:rows.map(row=>({id:row["vlan-id"]||"-",name:row.name||"-",running:row.running==="false"?"غير Running":"Running"}))}]});}catch(pdfError){console.error("VLAN PDF generation failed",pdfError);}
+    return true;
   } catch (error) {
     await dbPatch(
       "tg_networks",
