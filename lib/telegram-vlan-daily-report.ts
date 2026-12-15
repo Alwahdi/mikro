@@ -91,6 +91,7 @@ type UsageDaily = {
 type CardUsage = {
   vlan_id: number;
   username: string;
+  profile?: string | null;
   download_bytes: number;
   upload_bytes: number;
   total_bytes: number;
@@ -520,6 +521,56 @@ function sessionDayKey(value: string) {
   return modern?.[1] || "";
 }
 
+async function readDirectProfileMap(client: RouterOSClient, version: string) {
+  const profiles = new Map<string, string>();
+  try {
+    if (majorVersion(version) >= 7) {
+      const rows = await client.command("/user-manager/user-profile/print", [
+        "=.proplist=user,profile,state",
+      ]);
+      // Prefer active/running assignments, but retain a usable profile even when
+      // a RouterOS build exposes a different state vocabulary.
+      for (const row of rows) {
+        const user = String(row.user || "").trim();
+        const profile = String(row.profile || "").trim();
+        if (!user || !profile) continue;
+        const state = String(row.state || "").toLowerCase();
+        if (!profiles.has(user) || state.includes("active") || state.includes("running")) {
+          profiles.set(user, profile);
+        }
+      }
+    } else {
+      const rows = await client.command("/tool/user-manager/user/print", [
+        "=.proplist=username,actual-profile",
+      ]);
+      for (const row of rows) {
+        const user = String(row.username || "").trim();
+        const profile = String(row["actual-profile"] || "").trim();
+        if (user && profile) profiles.set(user, profile);
+      }
+    }
+  } catch {
+    // Profiles are enrichment only. A report must still be delivered when a
+    // RouterOS/User Manager build does not expose profile data.
+  }
+  return profiles;
+}
+
+function parseAgentProfiles(raw: string) {
+  const profiles = new Map<string, string>();
+  for (const item of String(raw || "").split(";").filter(Boolean)) {
+    const [username, profile, stateRaw] = item.split("~");
+    const user = String(username || "").trim();
+    const value = String(profile || "").trim();
+    if (!user || !value) continue;
+    const state = String(stateRaw || "").toLowerCase();
+    if (!profiles.has(user) || state.includes("active") || state.includes("running")) {
+      profiles.set(user, value);
+    }
+  }
+  return profiles;
+}
+
 async function readDirectCards(network: Network, states: UsageState[]) {
   const client = clientFor(network);
   try {
@@ -560,6 +611,7 @@ async function readDirectCards(network: Network, states: UsageState[]) {
       };
     }
 
+    const profiles = await readDirectProfileMap(client, version);
     const aggregated = new Map<string, CardUsage>();
     let unmapped = 0;
     let considered = 0;
@@ -579,6 +631,7 @@ async function readDirectCards(network: Network, states: UsageState[]) {
         aggregated.set(key, {
           vlan_id: vlan.vlan_id,
           username,
+          profile: profiles.get(username) || null,
           download_bytes: down,
           upload_bytes: up,
           total_bytes: down + up,
@@ -587,6 +640,7 @@ async function readDirectCards(network: Network, states: UsageState[]) {
           last_session: started,
         });
       } else {
+        if (!current.profile) current.profile = profiles.get(username) || null;
         current.download_bytes += down;
         current.upload_bytes += up;
         current.total_bytes += down + up;
@@ -609,6 +663,7 @@ async function readDirectCards(network: Network, states: UsageState[]) {
 }
 
 function parseAgentSessions(data: Record<string, string>, states: UsageState[]) {
+  const profiles = parseAgentProfiles(String(data.profiles || ""));
   const aggregated = new Map<string, CardUsage>();
   let unmapped = 0;
   let considered = 0;
@@ -626,6 +681,7 @@ function parseAgentSessions(data: Record<string, string>, states: UsageState[]) 
       aggregated.set(key, {
         vlan_id: vlan.vlan_id,
         username,
+        profile: profiles.get(username) || null,
         download_bytes: down,
         upload_bytes: up,
         total_bytes: down + up,
@@ -634,6 +690,7 @@ function parseAgentSessions(data: Record<string, string>, states: UsageState[]) 
         last_session: started || "",
       });
     } else {
+      if (!current.profile) current.profile = profiles.get(username) || null;
       current.download_bytes += down;
       current.upload_bytes += up;
       current.total_bytes += down + up;
@@ -655,6 +712,7 @@ async function persistCardUsage(networkId: string, dayKey: string, cards: CardUs
         day_key: dayKey,
         vlan_id: card.vlan_id,
         username: card.username,
+        profile: card.profile || null,
         download_bytes: Math.trunc(card.download_bytes),
         upload_bytes: Math.trunc(card.upload_bytes),
         total_bytes: Math.trunc(card.total_bytes),
@@ -753,6 +811,27 @@ async function buildAndSendReport(
   }
   for (const list of cardsByVlan.values()) list.sort((a, b) => b.total_bytes - a.total_bytes);
 
+  const globalUsers = new Map<string, CardUsage>();
+  for (const card of cards) {
+    const existing = globalUsers.get(card.username);
+    if (!existing) globalUsers.set(card.username, { ...card });
+    else {
+      existing.total_bytes += card.total_bytes;
+      existing.download_bytes += card.download_bytes;
+      existing.upload_bytes += card.upload_bytes;
+      existing.session_count += card.session_count;
+      if (!existing.profile && card.profile) existing.profile = card.profile;
+    }
+  }
+  const globalPackages = new Map<string, number>();
+  for (const card of globalUsers.values()) {
+    const profile = card.profile || "غير محددة";
+    globalPackages.set(profile, (globalPackages.get(profile) || 0) + 1);
+  }
+  const packageSummary = [...globalPackages.entries()]
+    .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+    .map(([profile, count]) => profile + " × " + count);
+
   const enriched = current.map((row) => {
     const values = [...(histByVlan.get(row.vlan_id)?.values() || [])];
     const avg = values.length ? values.reduce((a, b) => a + b, 0) / values.length : 0;
@@ -797,7 +876,8 @@ async function buildAndSendReport(
     "• VLAN " + x.row.vlan_id + " — <b>" + formatGb(x.row.total_bytes) + " GB</b> (" + pct(x.trend ?? 0) + " عن المتوسط)"
   );
   const cardLines = allCards.slice(0, 5).map((x, i) =>
-    (i + 1) + ". <code>" + esc(x.username) + "</code> • VLAN " + x.vlan_id + " • " + formatGb(x.total_bytes) + " GB"
+    (i + 1) + ". <code>" + esc(x.username) + "</code> • " + esc(x.profile || "بدون باقة") +
+    " • VLAN " + x.vlan_id + " • " + formatGb(x.total_bytes) + " GB"
   );
 
   let summary =
@@ -806,7 +886,9 @@ async function buildAndSendReport(
     "📅 " + esc(dayKey) + "\n" +
     "📦 إجمالي حركة VLANs: <b>" + formatGb(total) + " GB</b>\n" +
     "🧩 VLANs: <b>" + current.length + "</b> • مفعلة " + enabled.length + " • بدون حركة " + zero.length + "\n" +
-    "🎫 كروت ظهرت في جلسات اليوم: <b>" + new Set(cards.map((x) => x.username)).size + "</b>\n" +
+    "🎫 كروت استخدمت اليوم: <b>" + globalUsers.size + "</b>\n" +
+    "📦 الباقات: <b>" + esc(packageSummary.slice(0, 12).join(" • ") || "غير متاحة") + "</b>" +
+    (packageSummary.length > 12 ? " • +" + (packageSummary.length - 12) + " باقة" : "") + "\n" +
     "🧾 جلسات User Manager المطابقة: <b>" + cards.reduce((s, x) => s + x.session_count, 0) + "</b>\n\n";
 
   if (highest) summary += "🔥 الأعلى: <b>VLAN " + highest.row.vlan_id + "</b> — " + formatGb(highest.row.total_bytes) + " GB\n";
@@ -828,7 +910,7 @@ async function buildAndSendReport(
   const header = [
     "Date","VLAN ID","VLAN Name","Status","VLAN Total GB","VLAN Download/RX GB","VLAN Upload/TX GB",
     "7d Avg GB","Trend %","Cards Count","Sessions Count","Card","Card Download GB","Card Upload GB",
-    "Card Total GB","Card Sessions","First Session","Last Session"
+    "Card Total GB","Card Sessions","Card Profile","First Session","Last Session"
   ];
   const lines = [header.map(csvCell).join(",")];
   const sortedEnriched = [...enriched].sort((a, b) => a.row.vlan_id - b.row.vlan_id);
@@ -837,6 +919,8 @@ async function buildAndSendReport(
     "التاريخ: " + dayKey,
     "إجمالي حركة VLANs: " + formatGb(total) + " GB",
     "مصدر الكروت: " + sessionSource,
+    "إجمالي الكروت المستخدمة اليوم: " + globalUsers.size,
+    "توزيع الباقات: " + (packageSummary.join(" | ") || "غير متاح"),
     "",
   ];
   for (const x of sortedEnriched) {
@@ -851,7 +935,7 @@ async function buildAndSendReport(
         x.trend == null ? "" : x.trend.toFixed(0),
         x.row.cards_count,x.row.sessions_count,card?.username || "",
         card ? formatGb(card.download_bytes) : "",card ? formatGb(card.upload_bytes) : "",
-        card ? formatGb(card.total_bytes) : "",card?.session_count || "",
+        card ? formatGb(card.total_bytes) : "",card?.session_count || "",card?.profile || "",
         card?.first_session || "",card?.last_session || "",
       ].map(csvCell).join(","));
     }
@@ -864,13 +948,27 @@ async function buildAndSendReport(
       "TX/Upload: " + formatGb(x.row.tx_bytes) + " GB",
       "متوسط آخر " + x.historyDays + " أيام: " + (x.historyDays ? formatGb(x.avg) + " GB" : "لا يوجد تاريخ كافٍ"),
       "التغير: " + (x.trend == null ? "—" : pct(x.trend)),
-      "الكروت: " + x.row.cards_count + " | الجلسات: " + x.row.sessions_count
+      "الكروت: " + x.row.cards_count + " | الجلسات: " + x.row.sessions_count,
+      "الباقات: " + (() => {
+        const counts = new Map<string, Set<string>>();
+        for (const card of vlanCards) {
+          const profile = card.profile || "غير محددة";
+          const users = counts.get(profile) || new Set<string>();
+          users.add(card.username);
+          counts.set(profile, users);
+        }
+        return [...counts.entries()]
+          .sort((a, b) => b[1].size - a[1].size || a[0].localeCompare(b[0]))
+          .map(([profile, users]) => profile + " × " + users.size)
+          .join(" | ") || "لا توجد";
+      })()
     );
     if (!vlanCards.length) readable.push("الكروت المستخدمة: لا توجد جلسات User Manager مرتبطة بهذه VLAN اليوم.");
     else {
       readable.push("الكروت المستخدمة:");
       vlanCards.forEach((card,index)=>readable.push(
         "  " + (index + 1) + ") " + card.username +
+        " | الباقة " + (card.profile || "غير محددة") +
         " | " + formatGb(card.total_bytes) + " GB" +
         " | جلسات " + card.session_count +
         (card.first_session ? " | أول " + card.first_session : "") +
@@ -983,8 +1081,8 @@ export async function runVlanUsageCollector() {
           ...(collected.sampled > 0 ? {} : { reason: "no-vlans" }),
         });
       } else {
-        if (Number(network.agent_version || 0) < 6) {
-          results.push({ network_id: network.id, sampled: false, source: "agent", reason: "agent-v6-required" });
+        if (Number(network.agent_version || 0) < 7) {
+          results.push({ network_id: network.id, sampled: false, source: "agent", reason: "agent-v7-required" });
           continue;
         }
         const lastCmd = await recentAgentCommand(network.id, "vlan_usage");
@@ -1011,7 +1109,7 @@ export async function runVlanDailyReportTask(task: VlanReportTask) {
   const timeZone = validTimeZone(String(task.timezone || "")) ? String(task.timezone) : DEFAULT_TIMEZONE;
 
   if (network.connection_mode === "agent") {
-    if (Number(network.agent_version || 0) < 6) throw new Error("التقرير اليومي يحتاج Agent v6. افتح إعدادات تقرير VLAN للحصول على أمر التحديث.");
+    if (Number(network.agent_version || 0) < 7) throw new Error("التقرير اليومي يحتاج Agent v7. افتح إعدادات تقرير VLAN للحصول على أمر التحديث.");
     await queueAgent(network, "vlan_usage", 0, { telemetry: true, time_zone: timeZone });
     const queued = await queueAgent(network, "vlan_daily_report_data", chatId, {
       time_zone: timeZone,
@@ -1125,7 +1223,7 @@ async function enableReport(
     const baseline = await collectDirect(network, tz);
     if (baseline.sampled < 1) throw new Error("لم أجد أي VLAN على هذا الراوتر. لم يتم تفعيل التقرير.");
   } else {
-    if (Number(network.agent_version || 0) < 6) throw new Error("التقرير الكامل يحتاج Agent v6.");
+    if (Number(network.agent_version || 0) < 7) throw new Error("التقرير الكامل يحتاج Agent v7.");
     await queueAgent(network, "vlan_usage", 0, { telemetry: true, time_zone: tz });
   }
 
@@ -1188,8 +1286,8 @@ async function showMenu(chatId: number, userId: number, network: Network, settin
   const time = spec?.kind === "daily"
     ? String(spec.hour).padStart(2, "0") + ":" + String(spec.minute).padStart(2, "0")
     : "23:55";
-  const agentNote = network.connection_mode === "agent" && Number(network.agent_version || 0) < 6
-    ? "\n\n⚠️ هذه الشبكة تحتاج <b>Agent v6</b> للتقرير الكامل."
+  const agentNote = network.connection_mode === "agent" && Number(network.agent_version || 0) < 7
+    ? "\n\n⚠️ هذه الشبكة تحتاج <b>Agent v7</b> للتقرير الكامل."
     : "";
   const text =
     (settings ? "⚙️ <b>إعدادات الشبكة</b>\n━━━━━━━━━━━━━━━━━━\n" : "📈 <b>تقرير VLAN اليومي</b>\n━━━━━━━━━━━━━━━━━━\n") +
@@ -1206,7 +1304,7 @@ async function showMenu(chatId: number, userId: number, network: Network, settin
   } else {
     rows.push([{ text: "✅ تفعيل يوميًا 23:55", callback_data: "vlan_report:on" }]);
   }
-  if (network.connection_mode === "agent" && Number(network.agent_version || 0) < 6) {
+  if (network.connection_mode === "agent" && Number(network.agent_version || 0) < 7) {
     rows.push([{ text: "⬆️ تحديث Agent للتقرير", callback_data: "vlan_report:agent_upgrade" }]);
   }
   return send(chatId, text, { inline_keyboard: rows });
@@ -1228,7 +1326,7 @@ export async function handleTelegramVlanDailyReport(update: TgUpdate): Promise<b
       return true;
     }
     if (data === "vlan_report:on") {
-      if (network.connection_mode === "agent" && Number(network.agent_version || 0) < 6) {
+      if (network.connection_mode === "agent" && Number(network.agent_version || 0) < 7) {
         await showMenu(chatId, callback.from.id, network);
         return true;
       }
@@ -1273,7 +1371,7 @@ export async function handleTelegramVlanDailyReport(update: TgUpdate): Promise<b
         return true;
       }
       const command = agentInstallCommand(network.id, decryptSecret(network.agent_secret_ciphertext));
-      await send(chatId, "⬆️ <b>تحديث Agent v6</b>\nنفّذ هذا الأمر مرة واحدة في Terminal الراوتر:\n\n<code>" + esc(command) + "</code>\n\nبعدها انتظر اتصال Agent ثم فعّل التقرير.");
+      await send(chatId, "⬆️ <b>تحديث Agent v7</b>\nنفّذ هذا الأمر مرة واحدة في Terminal الراوتر:\n\n<code>" + esc(command) + "</code>\n\nبعدها انتظر اتصال Agent ثم فعّل التقرير.");
       return true;
     }
     return false;
@@ -1321,7 +1419,7 @@ export async function handleTelegramVlanDailyReport(update: TgUpdate): Promise<b
     /(?:شغل|فعل|فعّل|تفعيل|ابدا|ابدأ|enable|start).*(?:تقرير|فيلان|vlan)/iu.test(raw) ||
     Boolean(customTime);
   if (wantsEnable) {
-    if (network.connection_mode === "agent" && Number(network.agent_version || 0) < 6) {
+    if (network.connection_mode === "agent" && Number(network.agent_version || 0) < 7) {
       await showMenu(message.chat.id, message.from.id, network);
       return true;
     }
