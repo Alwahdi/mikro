@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { POST as v2Result } from "../result-v2/route";
 import { authenticateAgent, markAgentSeen } from "@/lib/router-agent";
 import { dbGet, dbPatch } from "@/lib/telegram-db";
+import { sendTelegramTextReportPdf } from "@/lib/telegram-pdf-report";
 
 export const runtime="nodejs";
 export const dynamic="force-dynamic";
