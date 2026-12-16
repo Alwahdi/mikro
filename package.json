@@ -27,7 +27,8 @@
     "recharts": "^2.15.3",
     "tailwind-merge": "^3.3.0",
     "tw-animate-css": "^1.3.4",
-    "@react-pdf/renderer": "4.9.2"
+    "@react-pdf/renderer": "4.9.2",
+    "postgres": "^3.4.7"
   },
   "devDependencies": {
     "@eslint/eslintrc": "^3",
