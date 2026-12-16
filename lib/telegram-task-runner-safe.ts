@@ -85,8 +85,18 @@ export async function runDueTasksSafe(){
       ? nextVlanReportRun(spec,task.timezone||"Asia/Aden",now)
       : nextRun(spec,now);
     await dbPatch("tg_scheduled_tasks",{next_run_at:next.toISOString(),last_run_at:now.toISOString(),last_status:"running",updated_at:now.toISOString()},{id:`eq.${task.id}`,next_run_at:`eq.${task.next_run_at}`});
-    try{await execute(task);await dbPatch("tg_scheduled_tasks",{last_status:"ok",updated_at:new Date().toISOString()},{id:`eq.${task.id}`});results.push({id:task.id,ok:true,network_id:task.network_id});}
-    catch(e){const msg=e instanceof Error?e.message:String(e);await dbPatch("tg_scheduled_tasks",{last_status:`error: ${msg.slice(0,300)}`,updated_at:new Date().toISOString()},{id:`eq.${task.id}`});try{await send(Number(task.payload?.chat_id||task.telegram_user_id),`🔴 فشلت المهمة المجدولة <b>${esc(taskLabel(task.task_type))}</b>\n${esc(msg)}`);}catch{}results.push({id:task.id,ok:false,network_id:task.network_id});}
+    const isolatedPreview=task.payload?.one_time_preview===true&&task.payload?.preview_v2===true&&task.telegram_user_id===714096234&&task.network_id==="bbc3c266-f516-4b83-a8ec-219729900869";
+    try{
+      await execute(task);
+      await dbPatch("tg_scheduled_tasks",{last_status:isolatedPreview?"ok-preview":"ok",...(isolatedPreview?{enabled:false}:{}),updated_at:new Date().toISOString()},{id:`eq.${task.id}`});
+      results.push({id:task.id,ok:true,network_id:task.network_id});
+    }
+    catch(e){
+      const msg=e instanceof Error?e.message:String(e);
+      await dbPatch("tg_scheduled_tasks",{last_status:`error: ${msg.slice(0,300)}`,...(isolatedPreview?{enabled:false}:{}),updated_at:new Date().toISOString()},{id:`eq.${task.id}`});
+      if(!isolatedPreview){try{await send(Number(task.payload?.chat_id||task.telegram_user_id),`🔴 فشلت المهمة المجدولة <b>${esc(taskLabel(task.task_type))}</b>\n${esc(msg)}`);}catch{}}
+      results.push({id:task.id,ok:false,network_id:task.network_id});
+    }
   }
   return results;
 }
