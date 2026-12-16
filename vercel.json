@@ -18,6 +18,12 @@
         "sin1"
       ],
       "maxDuration": 60
+    },
+    "app/api/telegram/preview-edge-relay-x26/route.ts": {
+      "regions": [
+        "sin1"
+      ],
+      "maxDuration": 60
     }
   }
 }
