@@ -1080,8 +1080,8 @@ async function buildAndSendPreviewReport(
   const uniqueCards = new Set(cards.map(x=>x.username)).size;
   const sessions = cards.reduce((s,x)=>s+x.session_count,0);
 
-  const firstTimes=current.map(x=>new Date(x.first_sample_at).getTime()).filter(Number.isFinite);
-  const lastTimes=current.map(x=>new Date(x.last_sample_at).getTime()).filter(Number.isFinite);
+  const firstTimes=current.map(x=>x.first_sample_at?new Date(x.first_sample_at).getTime():NaN).filter(Number.isFinite);
+  const lastTimes=current.map(x=>x.last_sample_at?new Date(x.last_sample_at).getTime():NaN).filter(Number.isFinite);
   const first=firstTimes.length?Math.min(...firstTimes):NaN;
   const last=lastTimes.length?Math.max(...lastTimes):NaN;
   const bounds=reportDayBounds(dayKey,timeZone);
