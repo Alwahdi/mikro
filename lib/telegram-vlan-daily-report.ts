@@ -9,7 +9,7 @@ const GIB = 1073741824;
 const DEFAULT_TIMEZONE = "Asia/Aden";
 const DEFAULT_HOUR = 23;
 const DEFAULT_MINUTE = 55;
-const SAMPLE_INTERVAL_MS = 4.5 * 60_000;
+const SAMPLE_INTERVAL_MS = 14.5 * 60_000;
 
 export type VlanReportTask = {
   id: string;
@@ -377,8 +377,8 @@ async function readDirectSnapshot(network: Network): Promise<CounterSnapshot[]> 
 }
 
 async function upsertChunks(table: string, rows: Record<string, unknown>[], conflict: string) {
-  for (let i = 0; i < rows.length; i += 150) {
-    await dbUpsert(table, rows.slice(i, i + 150), conflict);
+  for (let i = 0; i < rows.length; i += 250) {
+    await dbUpsert(table, rows.slice(i, i + 250), conflict);
   }
 }
 
