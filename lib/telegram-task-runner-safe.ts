@@ -2,7 +2,6 @@ import { randomBytes } from "crypto";
 import { decryptSecret } from "./telegram-crypto";
 import { dbGet, dbInsert, dbPatch } from "./telegram-db";
 import { RouterOSClient } from "./routeros-api";
-import { runSalesForNetwork } from "./telegram-sales";
 import { nextRun } from "./telegram-scheduler";
 import { nextVlanReportRun, runVlanDailyReportTask, type VlanReportTask } from "./telegram-vlan-daily-report";
 import type { ScheduleSpec } from "./telegram-nlu-pro";
@@ -62,7 +61,7 @@ async function directBinary(task:Task,n:Network){
 
 async function execute(task:Task){
   const n=await exactNetwork(task);if(!n)throw new Error("الشبكة المرتبطة بهذه المهمة لم تعد موجودة");
-  if(task.task_type==="sales")return runSalesForNetwork(Number(task.payload?.chat_id||task.telegram_user_id),task.telegram_user_id,task.network_id);
+  if(task.task_type==="sales"){const { runSalesForNetwork }=await import("./telegram-sales");return runSalesForNetwork(Number(task.payload?.chat_id||task.telegram_user_id),task.telegram_user_id,task.network_id);}
   if(task.task_type==="vlan_daily_report")return runVlanDailyReportTask(task as VlanReportTask);
   if(task.task_type==="backup_rsc")throw new Error("RSC المجدول متوقف حتى تتوفر وسيلة نقل ملف كامل على هذا الإصدار");
   if(n.connection_mode==="agent"){
