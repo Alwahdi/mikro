@@ -521,6 +521,35 @@ function sessionDayKey(value: string) {
   return modern?.[1] || "";
 }
 
+
+function dayKeyDate(dayKey: string) {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(dayKey);
+  if (!m) throw new Error("Invalid report day: " + dayKey);
+  return new Date(Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3])));
+}
+
+function parseRouterWallTime(value: string) {
+  const old = /^(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)\/(\d{1,2})\/(\d{4})\s+(\d{1,2}):(\d{2}):(\d{2})/i.exec(value);
+  if (old) return Date.UTC(Number(old[3]), months.indexOf(old[1].toLowerCase()), Number(old[2]), Number(old[4]), Number(old[5]), Number(old[6]));
+  const modern = /^(\d{4})-(\d{2})-(\d{2})\s+(\d{1,2}):(\d{2}):(\d{2})/.exec(value);
+  if (modern) return Date.UTC(Number(modern[1]), Number(modern[2]) - 1, Number(modern[3]), Number(modern[4]), Number(modern[5]), Number(modern[6]));
+  return null;
+}
+
+function completedDayKey(timeZone: string, now = new Date()) {
+  const p = zoneParts(now, timeZone);
+  const d = new Date(Date.UTC(p.year, p.month - 1, p.day - 1));
+  return String(d.getUTCFullYear()) + "-" + String(d.getUTCMonth() + 1).padStart(2, "0") + "-" + String(d.getUTCDate()).padStart(2, "0");
+}
+
+function reportDayBounds(dayKey: string, timeZone: string) {
+  const d = dayKeyDate(dayKey);
+  const start = localToUtc({ year:d.getUTCFullYear(), month:d.getUTCMonth()+1, day:d.getUTCDate(), hour:0, minute:0 }, timeZone);
+  const n = new Date(d.getTime()+86400000);
+  const end = localToUtc({ year:n.getUTCFullYear(), month:n.getUTCMonth()+1, day:n.getUTCDate(), hour:0, minute:0 }, timeZone);
+  return { start, end };
+}
+
 async function readDirectProfileMap(client: RouterOSClient, version: string) {
   const profiles = new Map<string, string>();
   try {
@@ -571,18 +600,23 @@ function parseAgentProfiles(raw: string) {
   return profiles;
 }
 
-async function readDirectCards(network: Network, states: UsageState[]) {
+async function readDirectCards(network: Network, states: UsageState[], requestedDayKey?: string) {
   const client = clientFor(network);
   try {
     const resource = await client.command("/system/resource/print", ["=.proplist=version"]);
     const version = resource[0]?.version || network.router_os_version || "";
     const clock = await client.command("/system/clock/print", ["=.proplist=date,time,gmt-offset,time-zone-name"]);
     const clockDate = clock[0]?.date || "";
-    const day = parseClockDay(clockDate);
-    const tomorrow = new Date(day.date.getTime() + 86400000);
-    const todayRouter = formatRouterDay(day.date, day.style);
-    const tomorrowRouter = formatRouterDay(tomorrow, day.style);
-    const reportDayKey = sessionDayKey(todayRouter);
+    const routerToday = parseClockDay(clockDate);
+    const reportDate = requestedDayKey ? dayKeyDate(requestedDayKey) : routerToday.date;
+    const previous = new Date(reportDate.getTime() - 86400000);
+    const tomorrow = new Date(reportDate.getTime() + 86400000);
+    const reportRouter = formatRouterDay(reportDate, routerToday.style);
+    const previousRouter = formatRouterDay(previous, routerToday.style);
+    const tomorrowRouter = formatRouterDay(tomorrow, routerToday.style);
+    const reportDayKey = sessionDayKey(reportRouter);
+    const dayStartWall = Date.UTC(reportDate.getUTCFullYear(), reportDate.getUTCMonth(), reportDate.getUTCDate());
+    const dayEndWall = dayStartWall + 86400000;
     const v7 = majorVersion(version) >= 7;
     const path = v7 ? "/user-manager/session/print" : "/tool/user-manager/session/print";
     const timeField = v7 ? "started" : "from-time";
@@ -591,35 +625,42 @@ async function readDirectCards(network: Network, states: UsageState[]) {
       : "=.proplist=user,user-ip,from-time,till-time,download,upload";
     let sessions: Record<string, string>[] = [];
     try {
-      try {
-        sessions = await client.command(path, [
-          proplist,
-          "?>" + timeField + "=" + todayRouter + " 00:00:00",
-          "?<" + timeField + "=" + tomorrowRouter + " 00:00:00",
-        ]);
-      } catch {
-        sessions = await client.command(path, [proplist]);
-      }
-    } catch {
+      sessions = await client.command(path, [
+        proplist,
+        "?>" + timeField + "=" + previousRouter + " 00:00:00",
+        "?<" + timeField + "=" + tomorrowRouter + " 00:00:00",
+      ]);
+    } catch (error) {
+      console.error("VLAN report User Manager filtered read failed", network.id, reportDayKey, error);
       return {
         cards: [] as CardUsage[],
         unmapped: 0,
         considered: 0,
-        source: "عدادات VLAN فقط (User Manager غير متاح)",
+        cross_midnight: 0,
+        source: "عدادات VLAN فقط (تعذر قراءة User Manager للفترة المطلوبة)",
         router_date: clockDate,
         offset_minutes: parseOffsetMinutes(clock[0]?.["gmt-offset"]),
       };
     }
 
+    console.log("VLAN report sessions", network.id, reportDayKey, "raw", sessions.length);
     const profiles = await readDirectProfileMap(client, version);
     const aggregated = new Map<string, CardUsage>();
     let unmapped = 0;
     let considered = 0;
+    let crossMidnight = 0;
     for (const row of sessions) {
       const username = row.user || "";
       const started = v7 ? row.started || "" : row["from-time"] || "";
-      if (!username || sessionDayKey(started) !== reportDayKey) continue;
+      const ended = v7 ? row.ended || "" : row["till-time"] || "";
+      if (!username || !started) continue;
+      const startWall = parseRouterWallTime(started);
+      const endWall = ended ? parseRouterWallTime(ended) : null;
+      if (startWall == null) continue;
+      const overlaps = startWall < dayEndWall && (endWall == null || endWall >= dayStartWall);
+      if (!overlaps) continue;
       considered++;
+      if (startWall < dayStartWall || (endWall != null && endWall > dayEndWall)) crossMidnight++;
       const ip = v7 ? row["user-address"] || "" : row["user-ip"] || "";
       const vlan = findVlanForIp(ip, states);
       if (!vlan) { unmapped++; continue; }
@@ -649,10 +690,12 @@ async function readDirectCards(network: Network, states: UsageState[]) {
         if (started > current.last_session) current.last_session = started;
       }
     }
+    console.log("VLAN report sessions matched", network.id, reportDayKey, considered, "mapped cards", aggregated.size, "unmapped", unmapped, "cross", crossMidnight);
     return {
       cards: [...aggregated.values()],
       unmapped,
       considered,
+      cross_midnight: crossMidnight,
       source: v7 ? "User Manager v7" : "User Manager v6",
       router_date: clockDate,
       offset_minutes: parseOffsetMinutes(clock[0]?.["gmt-offset"]),
@@ -1001,6 +1044,138 @@ async function buildAndSendReport(
   };
 }
 
+
+async function buildAndSendPreviewReport(
+  chatId: number,
+  network: Network,
+  timeZone: string,
+  dayKey: string,
+  cards: CardUsage[],
+  unmapped: number,
+  considered: number,
+  crossMidnight: number,
+  sessionSource: string,
+) {
+  await persistCardUsage(network.id, dayKey, cards);
+  const current = await dbGet<UsageDaily>("tg_vlan_usage_daily", {
+    network_id: "eq." + network.id,
+    day_key: "eq." + dayKey,
+    select: "*",
+    order: "vlan_id.asc",
+    limit: "5000",
+  });
+  if (!current.length) throw new Error("لا توجد بيانات VLAN محفوظة لليوم " + dayKey);
+
+  const state = await dbGet<UsageState>("tg_vlan_usage_state", {
+    network_id: "eq." + network.id,
+    select: "*",
+    limit: "5000",
+  });
+  const cumulative = state.reduce((s,x)=>s+Number(x.last_rx_bytes||0)+Number(x.last_tx_bytes||0),0);
+  const enabled = current.filter(x=>!x.disabled);
+  const total = enabled.reduce((s,x)=>s+Number(x.total_bytes||0),0);
+  const down = enabled.reduce((s,x)=>s+Number(x.rx_bytes||0),0);
+  const up = enabled.reduce((s,x)=>s+Number(x.tx_bytes||0),0);
+  const used = enabled.filter(x=>Number(x.total_bytes||0)>0).sort((a,b)=>Number(b.total_bytes||0)-Number(a.total_bytes||0));
+  const uniqueCards = new Set(cards.map(x=>x.username)).size;
+  const sessions = cards.reduce((s,x)=>s+x.session_count,0);
+
+  const firstTimes=current.map(x=>new Date(x.first_sample_at).getTime()).filter(Number.isFinite);
+  const lastTimes=current.map(x=>new Date(x.last_sample_at).getTime()).filter(Number.isFinite);
+  const first=firstTimes.length?Math.min(...firstTimes):NaN;
+  const last=lastTimes.length?Math.max(...lastTimes):NaN;
+  const bounds=reportDayBounds(dayKey,timeZone);
+  const partial=!Number.isFinite(first)||!Number.isFinite(last)||first>bounds.start.getTime()+15*60000||last<bounds.end.getTime()-15*60000;
+  const fmtTime=(ms:number)=>Number.isFinite(ms)?new Intl.DateTimeFormat("ar-YE",{timeZone,hour:"2-digit",minute:"2-digit"}).format(new Date(ms)):"—";
+
+  const top=used.slice(0,8).map((x,i)=>`${i+1}. <b>VLAN ${x.vlan_id}</b> • ${esc(x.vlan_name)} • <b>${formatGb(x.total_bytes)} GB</b>`).join("\n");
+  let summary =
+    "📊 <b>التقرير اليومي للشبكة</b>\n" +
+    "━━━━━━━━━━━━━━━━━━\n" +
+    "📡 <b>" + esc(network.identity || network.label) + "</b>\n" +
+    "📅 " + esc(dayKey) + " • 00:00–24:00 بتوقيت اليمن\n" +
+    (partial ? "🟠 <b>تغطية البيانات غير مكتملة:</b> " + esc(fmtTime(first)) + " → " + esc(fmtTime(last)) + "\n" : "🟢 <b>تغطية اليوم:</b> مكتملة تقريبًا\n") +
+    "\n<b>الملخص</b>\n" +
+    "📦 إجمالي VLANs اليوم: <b>" + formatGb(total) + " GB</b>\n" +
+    "⬇️ Download/RX: <b>" + formatGb(down) + " GB</b>\n" +
+    "⬆️ Upload/TX: <b>" + formatGb(up) + " GB</b>\n" +
+    "🧩 VLANs: <b>" + current.length + "</b> • سجلت حركة " + used.length + "\n" +
+    "🎫 الكروت الفريدة: <b>" + (considered ? String(uniqueCards) : "غير متاحة") + "</b>\n" +
+    "🧾 الجلسات المطابقة: <b>" + (considered ? String(sessions) : "غير متاحة") + "</b>\n" +
+    "🧮 العداد التراكمي الحالي للـVLANs: <b>" + formatGb(cumulative) + " GB</b>\n" +
+    "\n🔥 <b>أعلى VLANs استهلاكًا</b>\n" + (top || "لا توجد حركة مسجلة") + "\n";
+
+  if (!considered) summary += "\n⚠️ <b>الكروت:</b> لم يرجع User Manager جلسات قابلة للمطابقة لهذه الفترة؛ لا أعرض صفرًا على أنه استهلاك حقيقي.\n";
+  if (unmapped) summary += "\nℹ️ جلسات User Manager غير مرتبطة بأي subnet/VLAN: <b>" + unmapped + "</b>\n";
+  if (crossMidnight) summary += "\nℹ️ توجد <b>" + crossMidnight + "</b> جلسة عابرة لمنتصف الليل. الكرت يُحسب كمستخدم خلال اليوم، لكن بايتات تلك الجلسة هي عداد الجلسة الكامل وليست قصًا دقيقًا عند 00:00.\n";
+  summary += "\n📄 أرفقت PDF منظم: ملخص + جميع VLANs + الكروت والجلسات المتاحة.\nℹ️ استهلاك VLAN اليومي منفصل عن العداد التراكمي.";
+
+  await send(chatId, summary);
+
+  const cardByVlan=new Map<number,CardUsage[]>();
+  for(const card of cards){const list=cardByVlan.get(card.vlan_id)||[];list.push(card);cardByVlan.set(card.vlan_id,list);}
+  for(const list of cardByVlan.values())list.sort((a,b)=>b.total_bytes-a.total_bytes);
+
+  const vlanRows=current.map(x=>({
+    vlan:String(x.vlan_id),name:String(x.vlan_name||""),total:formatGb(x.total_bytes)+" GB",
+    down:formatGb(x.rx_bytes)+" GB",up:formatGb(x.tx_bytes)+" GB",
+    cards:String(cardByVlan.get(x.vlan_id)?.length||0),
+    sessions:String((cardByVlan.get(x.vlan_id)||[]).reduce((s,z)=>s+z.session_count,0)),
+  }));
+  const cardRows=[...cards].sort((a,b)=>a.vlan_id-b.vlan_id||b.total_bytes-a.total_bytes).map(x=>({
+    vlan:String(x.vlan_id),card:x.username,profile:x.profile||"—",usage:formatGb(x.total_bytes)+" GB",
+    sessions:String(x.session_count),first:x.first_session||"—",last:x.last_session||"—"
+  }));
+
+  const sections:any[]=[];
+  for(let i=0;i<vlanRows.length;i+=50)sections.push({
+    title:"تفاصيل VLANs " + (i+1) + "–" + Math.min(i+50,vlanRows.length),
+    columns:[
+      {key:"vlan",label:"VLAN",width:0.65},{key:"name",label:"الاسم",width:1.5},{key:"total",label:"اليوم",width:1},
+      {key:"down",label:"RX",width:0.9},{key:"up",label:"TX",width:0.9},{key:"cards",label:"الكروت",width:0.7},{key:"sessions",label:"الجلسات",width:0.75}
+    ],rows:vlanRows.slice(i,i+50)
+  });
+  if(cardRows.length){
+    for(let i=0;i<cardRows.length;i+=45)sections.push({
+      title:"الكروت والجلسات " + (i+1) + "–" + Math.min(i+45,cardRows.length),
+      columns:[
+        {key:"vlan",label:"VLAN",width:0.55},{key:"card",label:"الكرت",width:1.15},{key:"profile",label:"الباقة",width:1.1},
+        {key:"usage",label:"الاستهلاك",width:0.9},{key:"sessions",label:"الجلسات",width:0.6},
+        {key:"first",label:"أول جلسة",width:1.2},{key:"last",label:"آخر جلسة",width:1.2}
+      ],rows:cardRows.slice(i,i+45)
+    });
+  }else{
+    sections.push({title:"الكروت والجلسات",bullets:["لا توجد بيانات كروت موثوقة لهذه الفترة؛ لم يتم استبدال البيانات الناقصة بأصفار."]});
+  }
+
+  try{
+    const {sendTelegramPdfReport}=await import("./telegram-pdf-report");
+    await sendTelegramPdfReport(chatId,{
+      title:"تقرير VLAN اليومي",
+      subtitle:"ملخص تنفيذي ثم جميع VLANs والكروت والجلسات المتاحة",
+      network:String(network.identity||network.label),
+      reportType:"vlan-daily-preview",
+      filenameHint:"vlan-daily-"+dayKey,
+      summary:partial
+        ?"بيانات اليوم غير مكتملة: التغطية من "+fmtTime(first)+" إلى "+fmtTime(last)+". الأرقام المعروضة لا تُقدَّم على أنها يوم كامل."
+        :"تغطية اليوم مكتملة تقريبًا. استهلاك اليوم مفصول عن العدادات التراكمية.",
+      metrics:[
+        {label:"استهلاك VLANs اليوم",value:formatGb(total)+" GB",tone:partial?"warn":"good"},
+        {label:"Download / RX",value:formatGb(down)+" GB"},
+        {label:"Upload / TX",value:formatGb(up)+" GB"},
+        {label:"الكروت الفريدة",value:considered?String(uniqueCards):"غير متاحة",tone:considered?"good":"warn"},
+        {label:"الجلسات",value:considered?String(sessions):"غير متاحة",tone:considered?"neutral":"warn"},
+        {label:"التراكمي الحالي",value:formatGb(cumulative)+" GB"},
+      ],sections,
+    });
+  }catch(error){
+    console.error("VLAN preview PDF failed",error);
+    throw new Error("تم تجهيز بيانات التقرير لكن فشل إنشاء PDF: "+(error instanceof Error?error.message:String(error)));
+  }
+
+  return {day_key:dayKey,vlans:current.length,total_bytes:total,cards:uniqueCards,sessions,partial,cross_midnight:crossMidnight,session_source:sessionSource};
+}
+
 async function collectDirect(network: Network, timeZone: string) {
   const snapshot = await readDirectSnapshot(network);
   return applyVlanCounterSnapshot(network.id, snapshot, timeZone);
@@ -1117,6 +1292,54 @@ export async function runVlanDailyReportTask(task: VlanReportTask) {
     });
     if (!queued) throw new Error("يوجد تقرير VLAN قيد التنفيذ عبر Agent");
     return { queued: true };
+  }
+
+  const previewV2 = task.payload?.preview_v2 === true &&
+    network.id === "bbc3c266-f516-4b83-a8ec-219729900869" &&
+    task.telegram_user_id === 714096234 &&
+    chatId === 714096234;
+
+  if (previewV2) {
+    const reportDay = typeof task.payload?.report_day === "string" && /^\d{4}-\d{2}-\d{2}$/.test(String(task.payload.report_day))
+      ? String(task.payload.report_day)
+      : completedDayKey(timeZone);
+    const progress = await send(chatId,
+      "⏳ <b>جاري تجهيز التقرير اليومي للـ VLANs</b>\n📡 " + esc(network.identity || network.label) +
+      "\n📅 " + esc(reportDay) + "\n\n1/4 • التحقق من بيانات اليوم…"
+    );
+    try {
+      const states = await dbGet<UsageState>("tg_vlan_usage_state", {
+        network_id: "eq." + network.id,
+        select: "*",
+        limit: "5000",
+      });
+      await edit(chatId, progress.message_id,
+        "⏳ <b>جاري تجهيز التقرير اليومي للـ VLANs</b>\n📡 " + esc(network.identity || network.label) +
+        "\n📅 " + esc(reportDay) + "\n\n2/4 • قراءة الكروت والجلسات من User Manager…"
+      );
+      const sessionData = await readDirectCards(network, states, reportDay);
+      await edit(chatId, progress.message_id,
+        "⏳ <b>جاري تجهيز التقرير اليومي للـ VLANs</b>\n📡 " + esc(network.identity || network.label) +
+        "\n📅 " + esc(reportDay) + "\n\n3/4 • تنظيم VLANs والكروت وإنشاء PDF…"
+      );
+      const result = await buildAndSendPreviewReport(
+        chatId, network, timeZone, reportDay,
+        sessionData.cards, sessionData.unmapped, sessionData.considered,
+        Number(sessionData.cross_midnight || 0), sessionData.source
+      );
+      await edit(chatId, progress.message_id,
+        "✅ <b>اكتمل التقرير التجريبي</b>\n📡 " + esc(network.identity || network.label) +
+        "\n📅 " + esc(reportDay) + "\n\nتم إرسال الملخص وملف PDF إلى هذا الحساب فقط."
+      );
+      return result;
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      await edit(chatId, progress.message_id,
+        "🔴 <b>تعذر إكمال التقرير التجريبي</b>\n📡 " + esc(network.identity || network.label) +
+        "\n📅 " + esc(reportDay) + "\n\n" + esc(msg)
+      );
+      throw error;
+    }
   }
 
   await collectDirect(network, timeZone);
