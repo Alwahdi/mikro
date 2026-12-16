@@ -5,7 +5,12 @@ const nextConfig: NextConfig = {
     ignoreDuringBuilds: true,
   },
   serverExternalPackages: ["pdfkit"],
-  /* config options here */
+  // PDFKit 0.21 loads standard font metrics from disk at runtime. Vercel's
+  // file tracer does not infer those dynamic reads, so include them explicitly
+  // for every server route that may share the React-PDF server chunk.
+  outputFileTracingIncludes: {
+    "/*": ["./node_modules/pdfkit/js/standard-fonts/**/*"],
+  },
 };
 
 export default nextConfig;
