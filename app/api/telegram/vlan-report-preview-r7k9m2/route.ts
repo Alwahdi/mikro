@@ -5,7 +5,8 @@ import { RouterOSClient } from "@/lib/routeros-api";
 
 export const runtime="nodejs";
 export const dynamic="force-dynamic";
-export const maxDuration=120;\nexport const preferredRegion="sin1";
+export const maxDuration=120;
+export const preferredRegion="sin1";
 
 type Network={id:string;telegram_user_id:number;connection_mode:"direct"|"agent";host?:string|null;port?:number|null;username?:string|null;password_ciphertext?:string|null;protocol:"api"|"api-ssl";tls_verify:boolean;router_os_version?:string|null};
 const NETWORK_ID="bbc3c266-f516-4b83-a8ec-219729900869";
