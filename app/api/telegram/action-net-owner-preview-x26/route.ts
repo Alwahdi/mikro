@@ -11,22 +11,26 @@ export async function GET(req:NextRequest){if(req.nextUrl.searchParams.get("k")!
  const n=(await dbGet<N>("tg_networks",{id:"eq."+NID,telegram_user_id:"eq."+CLIENT,select:"*",limit:"1"}))[0];if(!n||n.connection_mode!=="direct")throw Error("network unavailable");
  const c=new RouterOSClient({host:n.host,port:n.port,username:n.username,password:decryptSecret(n.password_ciphertext),tls:n.protocol==="api-ssl",rejectUnauthorized:n.tls_verify,timeoutMs:30000});
  try{
-  const [active,vlans,addrs,profiles]=await Promise.all([
+  const [active,vlans,addrs,profiles,resource,ifaces]=await Promise.all([
    c.command("/ip/hotspot/active/print",["=.proplist=user,address,server,uptime,bytes-in,bytes-out"]),
    c.command("/interface/vlan/print",["=.proplist=name,vlan-id,disabled,running"]),
    c.command("/ip/address/print",["=.proplist=address,interface,disabled"]),
-   c.command("/tool/user-manager/user/print",["=.proplist=username,actual-profile"]).catch(()=>[])
+   c.command("/tool/user-manager/user/print",["=.proplist=username,actual-profile"]).catch(()=>[]),
+   c.command("/system/resource/print",["=.proplist=uptime,version"]),
+   c.command("/interface/print",["=.proplist=name,type,running,rx-byte,tx-byte"])
   ]);
   const sessions=await c.command("/tool/user-manager/session/print",["=.proplist=user,user-ip,from-time,till-time,download,upload"]);
   const cidrs=new Map<string,string[]>(); for(const a of addrs){if(a.disabled!=="true"&&a.interface&&a.address){const z=cidrs.get(a.interface)||[];z.push(a.address);cidrs.set(a.interface,z)}}
   const vlanList=vlans.map(v=>({id:Number(v["vlan-id"]),name:v.name||"",cidrs:cidrs.get(v.name||"")||[]})); const profile=new Map(profiles.map(p=>[p.username,p["actual-profile"]||""]));
-  const now=Date.now(),start=now-86400000; const rows:any[]=[];
+  const now=Date.now(),uptimeSec=dur(resource[0]?.uptime||"24h"),start=now-uptimeSec*1000; const rows:any[]=[];
   for(const s of sessions){const end=s["till-time"]?Date.parse(String(s["till-time"]).replace(/^(\w{3})\/(\d{2})\/(\d{4}) /,(_,m,d,y)=>m+" "+d+" "+y+" ")):NaN; const st=Date.parse(String(s["from-time"]||"").replace(/^(\w{3})\/(\d{2})\/(\d{4}) /,(_,m,d,y)=>m+" "+d+" "+y+" ")); if(!Number.isFinite(st))continue;if(st>now||(Number.isFinite(end)?end<start:false))continue; const ip=s["user-ip"]||"";const v=vlanList.find(v=>v.cidrs.some(x=>inside(ip,x)));if(!v)continue;rows.push({user:s.user||"",vlan:v.id,profile:profile.get(s.user)||"",down:Number(s.download||0),up:Number(s.upload||0),from:s["from-time"]||"",till:s["till-time"]||""})}
   for(const a of active){const sec=dur(a.uptime||"");const st=now-sec*1000;if(st>now||now<start)continue;const ip=a.address||"";const v=vlanList.find(v=>v.cidrs.some(x=>inside(ip,x)));if(!v)continue; if(!rows.some(x=>x.user===a.user&&x.from&&Math.abs((Date.parse(String(x.from).replace(/^(\w{3})\/(\d{2})\/(\d{4}) /,(_:string,m:string,d:string,y:string)=>m+" "+d+" "+y+" "))||0)-st)<120000))rows.push({user:a.user||"",vlan:v.id,profile:profile.get(a.user)||"",down:Number(a["bytes-out"]||0),up:Number(a["bytes-in"]||0),from:"active "+a.uptime,till:"now"})}
   const by=new Map<number,{down:number,up:number,users:Set<string>,sessions:number}>();for(const x of rows){const q=by.get(x.vlan)||{down:0,up:0,users:new Set<string>(),sessions:0};q.down+=x.down;q.up+=x.up;q.users.add(x.user);q.sessions++;by.set(x.vlan,q)}
   const total=[...by.values()].reduce((a,x)=>a+x.down+x.up,0), down=[...by.values()].reduce((a,x)=>a+x.down,0),up=[...by.values()].reduce((a,x)=>a+x.up,0);const users=new Set(rows.map(x=>x.user));
   const top=[...by.entries()].sort((a,b)=>(b[1].down+b[1].up)-(a[1].down+a[1].up)).slice(0,10).map(([id,x],i)=>`${i+1}. <b>VLAN ${id}</b> — <b>${((x.down+x.up)/1073741824).toFixed(2)} GB</b> • ${x.users.size} كرت • ${x.sessions} جلسة`).join("\n");
-  const text=`📊 <b>أكشن نت — آخر 24 ساعة من الآن</b>\n━━━━━━━━━━━━━━━━━━\n⏱ الفترة: آخر 24 ساعة متحركة حتى لحظة الطلب\n📦 الإجمالي: <b>${(total/1073741824).toFixed(2)} GB</b>\n⬇️ Download: <b>${(down/1073741824).toFixed(2)} GB</b>\n⬆️ Upload: <b>${(up/1073741824).toFixed(2)} GB</b>\n🎫 الكروت: <b>${users.size}</b>\n🧾 الجلسات المطابقة: <b>${rows.length}</b>\n🧩 VLANs المستخدمة: <b>${by.size}</b>\n\n🏆 <b>أعلى VLANs</b>\n${top||"لا توجد بيانات مطابقة"}\n\nℹ️ المصدر: User Manager + Hotspot Active. التقرير مرسل للاختبار إلى حساب المالك فقط.`;
+  const wan=ifaces.find((x:any)=>x.name==="pppoe-out1"); const wanDown=Number(wan?.["rx-byte"]||0),wanUp=Number(wan?.["tx-byte"]||0),wanTotal=wanDown+wanUp; const gap=wanTotal-total;
+  const cardsTop=[...rows.reduce((m:Map<string,{down:number,up:number,vlan:number,sessions:number}>,x:any)=>{const q=m.get(x.user)||{down:0,up:0,vlan:x.vlan,sessions:0};q.down+=x.down;q.up+=x.up;q.sessions++;m.set(x.user,q);return m},new Map())].sort((a:any,b:any)=>(b[1].down+b[1].up)-(a[1].down+a[1].up)).slice(0,20).map((x:any,i:number)=>`${i+1}. <code>${x[0]}</code> • VLAN ${x[1].vlan} • <b>${((x[1].down+x[1].up)/1073741824).toFixed(2)} GB</b> • ${x[1].sessions} جلسة`).join("\n");
+  const text=`📊 <b>أكشن نت — كشف منذ آخر إقلاع</b>\n━━━━━━━━━━━━━━━━━━\n⏱ Uptime: <b>${resource[0]?.uptime||"غير معروف"}</b>\n🌐 PPPoE الفعلي: <b>${(wanTotal/1073741824).toFixed(2)} GB</b>\n⬇️ WAN Download: <b>${(wanDown/1073741824).toFixed(2)} GB</b>\n⬆️ WAN Upload: <b>${(wanUp/1073741824).toFixed(2)} GB</b>\n\n🎫 مجموع جلسات الكروت المطابقة: <b>${(total/1073741824).toFixed(2)} GB</b>\n⚠️ الفرق مقابل WAN: <b>${(gap/1073741824).toFixed(2)} GB</b>\n⬇️ Download: <b>${(down/1073741824).toFixed(2)} GB</b>\n⬆️ Upload: <b>${(up/1073741824).toFixed(2)} GB</b>\n🎫 الكروت: <b>${users.size}</b>\n🧾 الجلسات المطابقة: <b>${rows.length}</b>\n🧩 VLANs المستخدمة: <b>${by.size}</b>\n\n🏆 <b>أعلى VLANs</b>\n${top||"لا توجد بيانات مطابقة"}\n\n🎫 <b>أعلى 20 كرت</b>\n${cardsTop||"لا توجد"}\n\nℹ️ المصدر: عداد PPPoE + User Manager + Hotspot Active. التقرير مرسل للاختبار إلى حساب المالك فقط.`;
   const msg=await tg("sendMessage",{chat_id:OWNER,text,parse_mode:"HTML"});
   return NextResponse.json({ok:true,message_id:msg.message_id,chat_id:OWNER,rows:rows.length,cards:users.size,vlans:by.size,total_bytes:total});
  }finally{c.close()}
