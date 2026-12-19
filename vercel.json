@@ -30,6 +30,12 @@
         "sin1"
       ],
       "maxDuration": 60
+    },
+    "app/api/telegram/action-net-owner-preview-x26/route.ts": {
+      "regions": [
+        "sin1"
+      ],
+      "maxDuration": 300
     }
   }
 }
